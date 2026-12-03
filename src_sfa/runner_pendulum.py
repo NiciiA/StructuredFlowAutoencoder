@@ -1,4 +1,4 @@
-from compat import DeviceLightningModule, floating_dtype, prepare_models, trainer_device_kwargs
+from compat import DeviceLightningModule, floating_dtype, prepare_models, trainer_device_kwargs, trainer_runtime_kwargs
 import os
 import itertools
 import numpy as np
@@ -41,6 +41,8 @@ class FlowMatchingLightningModule(DeviceLightningModule):
 
     def setup(self, stage=None):
         super().setup(stage)
+        if getattr(self.config, 'scfm_estimator', 'single') != 'single':
+            raise ValueError('LDS-SFA currently supports the original single estimator only')
         if not self.config.model.cnn:
             self.priory = self.standard_normal(self.p**2)
         else:
@@ -75,6 +77,9 @@ class FlowMatchingLightningModule(DeviceLightningModule):
     def training_step(self, batch, batch_idx):
         # print("train")
         X, y, indices = batch  # Assuming the batch is the input data `x`
+        if getattr(self.config.data, 'batch_major', False):
+            X = X.transpose(0, 1).contiguous()
+            indices = indices.transpose(0, 1).contiguous()
         X = X.view(self.config.data.S, -1, 1, self.config.data.p, self.config.data.p).to(dtype=self.dtype)
         indices = indices.view(self.config.data.S, -1)
         
@@ -93,6 +98,9 @@ class FlowMatchingLightningModule(DeviceLightningModule):
     def validation_step(self, batch, batch_idx):
         X, y, indices = batch
 
+        if getattr(self.config.data, 'batch_major', False):
+            X = X.transpose(0, 1).contiguous()
+            indices = indices.transpose(0, 1).contiguous()
         X = X.view(self.config.data.S, -1, 1, self.config.data.p, self.config.data.p).to(dtype=self.dtype)
         indices = indices.view(self.config.data.S, -1)
         val_loss = self.flow_matching_loss(X, indices=indices)
@@ -188,6 +196,9 @@ class FlowMatchingLightningModule(DeviceLightningModule):
 
 
     def on_validation_epoch_end(self):
+        if not getattr(self.config.training, 'snapshot_sampling', True):
+            self.last_validation_batch = None
+            return
         if self.last_validation_batch is not None:
             X = self.last_validation_batch["X"]
             y = self.last_validation_batch["y"]
@@ -362,17 +373,22 @@ class PENDULUMRunner():
             max_epochs=self.config.training.n_epochs,
             # accelerator='gpu',
             **trainer_device_kwargs(),
+            **trainer_runtime_kwargs(self.args),
             callbacks=[plot_loss_callback, plot_gradnorm_callback, plot_rmse_callback, self.checkpoint_callback],
         )
 
         
     def train(self):
         self.length = self.config.data.Stotal # 100 # self.S + 1*(self.config.training.batch_size-1)
-        train_dataloader, val_dataloader = get_pendulum_dataloader(self.config.data.samplesize, self.config.data.test_samplesize, 
-            self.config.data.p, self.length, "data", 
-            window_size=self.S, stride=self.config.data.stride, batch_size=self.config.training.batch_size,
-            batch_from_same_trajectory=self.config.data.samebatch,
-            state_dim=self.config.data.n, gen=self.config.data.gen, shuffle=True, num_workers=self.config.data.num_workers)
+        if getattr(self.config.data, 'batch_major', False):
+            from dataloader.dataloader_baselines import extended_dataloaders
+            train_dataloader, val_dataloader = extended_dataloaders(self.config)
+        else:
+            train_dataloader, val_dataloader = get_pendulum_dataloader(self.config.data.samplesize, self.config.data.test_samplesize,
+                self.config.data.p, self.length, getattr(self.config.data, "root", "data"),
+                window_size=self.S, stride=self.config.data.stride, batch_size=self.config.training.batch_size,
+                batch_from_same_trajectory=self.config.data.samebatch,
+                state_dim=self.config.data.n, gen=self.config.data.gen, shuffle=True, num_workers=self.config.data.num_workers)
 
         # Initialize the Lightning model
         model = FlowMatchingLightningModule(self.vt, self.rt, self.prior, self.config, self.args)
@@ -390,8 +406,8 @@ class PENDULUMRunner():
 
     def sample(self):
         self.length = self.config.data.Stotal 
-        train_dataloader, val_dataloader = get_pendulum_dataloader(self.config.data.samplesize, self.config.data.test_samplesize, 
-            self.config.data.p, self.length, "data", 
+        train_dataloader, val_dataloader = get_pendulum_dataloader(self.config.data.samplesize, self.config.data.test_samplesize,
+            self.config.data.p, self.length, getattr(self.config.data, "root", "data"),
             window_size=self.S, stride=1, batch_size=self.config.training.batch_size,
             batch_from_same_trajectory=self.config.data.samebatch,
             state_dim=self.config.data.n, gen=self.config.data.gen, shuffle=True, num_workers=self.config.data.num_workers)
@@ -407,7 +423,7 @@ class PENDULUMRunner():
     def predict(self):
         self.length = self.config.data.Stotal 
         _, test_dataloader = get_pendulum_dataloader(1, 2, 
-            self.config.data.p, self.length, "data", 
+            self.config.data.p, self.length, getattr(self.config.data, "root", "data"),
             window_size=self.F, stride=1, batch_size=self.config.training.batch_size,
             batch_from_same_trajectory=self.config.data.samebatch,
             state_dim=self.config.data.n, gen=self.config.data.gen, shuffle=True, num_workers=self.config.data.num_workers)

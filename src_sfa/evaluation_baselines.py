@@ -19,7 +19,7 @@ from torchmetrics.functional.image import structural_similarity_index_measure
 from torch.utils.data import DataLoader
 from torchvision.utils import save_image
 
-from dataloader.dataloader_mnist import get_mnist, inv_transform
+from dataloader.dataloader_mnist import get_mnist, inv_transform, mnist_holdout_indices
 from dataloader.dataloader_pinwheel import get_dataset
 
 
@@ -60,10 +60,23 @@ def evaluation_data(config, seed, limit, data_root='data', return_indices=False)
                 return batch[0], batch[1], batch[2]
             return batch[0], batch[1]
         if config.data.dataset == 'MNIST':
+            from dataloader.dataloader_mnist import mnist_split_kwargs, MNIST
             _, val, _, sampler = get_mnist(config.data.n_classes, data_root,
                                             config.data.samplesize, config.data.test_samplesize,
-                                            logtran=config.data.logit_transform)
-            indices = list(sampler)[:limit]
+                                            logtran=config.data.logit_transform, **mnist_split_kwargs(config.data))
+            if getattr(config.data, 'train_validation_seed', None) is not None:
+                if getattr(config.evaluation, 'split', 'validation') == 'test':
+                    val = MNIST(data_root + '_test', train=False, download=False, transform=val.transform)
+                    pool = list(range(len(val)))
+                else:
+                    pool = list(sampler.indices)
+                indices = np.random.permutation(pool)[:limit].tolist()
+            elif getattr(config.data, 'validation_seed', None) is not None:
+                validation, test = mnist_holdout_indices(val, config.data.n_classes, config.data.test_samplesize, config.data.validation_seed)
+                pool = test if getattr(config.evaluation, 'split', 'validation') == 'test' else validation
+                indices = np.random.permutation(pool)[:limit].tolist()
+            else:
+                indices = list(sampler)[:limit]
             loader = DataLoader(val, batch_size=len(indices), sampler=indices, num_workers=0)
         elif config.data.dataset == 'PinWheel':
             # Generate the same train-then-validation draws as SFA without overwriting its CSVs.
@@ -71,6 +84,8 @@ def evaluation_data(config, seed, limit, data_root='data', return_indices=False)
                 train_dir = str(Path(root) / 'data')
                 Path(train_dir).mkdir()
                 Path(train_dir + '_test').mkdir()
+                if getattr(config.evaluation, 'split', 'validation') == 'test' and getattr(config.data, 'independent_test', False):
+                    np.random.seed(seed + 100000)
                 _, val = get_dataset(config.data.n_classes, train_dir, config.data.samplesize,
                                       config.data.test_samplesize)
             indices = np.random.permutation(len(val))[:limit].tolist()
@@ -192,6 +207,11 @@ def evaluate_baseline(module, x, y, seed=123, n_gen=512, projections=128):
                    acceleration_wasserstein=None, latent_recovery_rmse=None,
                    latent_recovery_note=('No coordinate alignment assumed; trajectory baselines expose global codes'
                                          if config.data.dataset == 'PENDULUM' else None),
+                   posterior_predictive_mse=None, posterior_predictive_rmse=None, posterior_predictive_ssim=None,
+                   mixture_nmi=None, mixture_ari=None, mixture_soft_nmi_repository=None,
+                   rmse_x_repository=None, rmse_z_raw=None, rmse_z_coordinate=None,
+                   w1_empirical=None, w1_sample_count=None,
+                   reconstruction_kind=('posterior_predictive_draw_legacy' if hasattr(module, 'module') else 'decoder_at_posterior_mean'),
                    evaluation_split=getattr(config.evaluation, 'split', 'validation') if hasattr(config, 'evaluation') else 'validation')
     if reconstructed is not None:
         reconstruction = observation_space(reconstructed.detach().cpu(), config).to(torch.float32)
@@ -209,11 +229,12 @@ def evaluate_baseline(module, x, y, seed=123, n_gen=512, projections=128):
             latent.detach().cpu().numpy())
         metrics['latent_nmi'] = float(normalized_mutual_info_score(y.numpy(), clusters))
         metrics['latent_ari'] = float(adjusted_rand_score(y.numpy(), clusters))
-    if config.data.dataset == 'RNA':
-        metrics['reference_vendi'] = vendi_score(reference.numpy())
-        metrics['generated_vendi'] = vendi_score(generated.flatten(1).numpy())
+    if config.data.dataset in ('RNA', 'MNIST', 'PinWheel'):
+        metrics['reference_vendi'] = vendi_score(reference.flatten(1).numpy())
+        metrics['generated_vendi'] = vendi_score(observation_space(generated, config).flatten(1).numpy())
         if latent is not None:
             metrics['latent_vendi'] = vendi_score(latent.detach().cpu().numpy())
+    if config.data.dataset == 'RNA':
         real_expression, fake_expression = reference, generated.to(torch.float32)
         metrics['generated_negative_fraction'] = (fake_expression < 0).float().mean().item()
         metrics['gene_mean_rmse'] = (real_expression.mean(0) - fake_expression.mean(0)).square().mean().sqrt().item()
@@ -226,6 +247,35 @@ def evaluate_baseline(module, x, y, seed=123, n_gen=512, projections=128):
             metrics[f'reference_{label}_rms'] = real_motion.square().mean().sqrt().item()
             metrics[f'generated_{label}_rms'] = fake_motion.square().mean().sqrt().item()
             metrics[f'{label}_wasserstein'] = float(wasserstein_distance(real_motion.numpy(), fake_motion.numpy()))
+    with evaluation_seed(seed + 1), torch.no_grad():
+        prediction = module.posterior_predictive(device_x) if hasattr(module, 'posterior_predictive') else None
+        probabilities = module.class_probabilities(device_x) if hasattr(module, 'class_probabilities') else None
+        states = module.latent_trajectory(device_x, sample=True) if hasattr(module, 'latent_trajectory') else None
+    for value in (probabilities, states):
+        if value is not None and not torch.isfinite(value).all():
+            raise ValueError('Evaluation produced non-finite posterior probabilities/states')
+    if prediction is not None:
+        if not torch.isfinite(prediction.reshape(-1)).all():
+            raise ValueError('Non-finite posterior predictive sample')
+        prediction = observation_space(prediction.detach().cpu(), config).float()
+        metrics['posterior_predictive_mse'] = (prediction - reference).square().mean().item()
+        metrics['posterior_predictive_rmse'] = metrics['posterior_predictive_mse'] ** .5
+        if config.data.dataset == 'MNIST':
+            metrics['posterior_predictive_ssim'] = structural_similarity_index_measure(prediction, reference, data_range=1.).item()
+        if config.data.dataset == 'PENDULUM':
+            metrics['rmse_x_repository'] = (prediction - reference).square().sum(-1).mean(1).sqrt().mean().item()
+    if probabilities is not None:
+        from utils import soft_nmi
+        probabilities = probabilities.detach().cpu().numpy()
+        assignments = probabilities.argmax(-1)
+        metrics['mixture_nmi'] = float(normalized_mutual_info_score(y.numpy(), assignments))
+        metrics['mixture_ari'] = float(adjusted_rand_score(y.numpy(), assignments))
+        metrics['mixture_soft_nmi_repository'] = float(soft_nmi(probabilities, y.numpy()))
+    if states is not None and config.data.dataset == 'PENDULUM' and tuple(states.shape) == tuple(y.shape):
+        error = states.detach().cpu() - y
+        metrics['rmse_z_raw'] = error.square().sum(-1).mean(1).sqrt().mean().item()
+        metrics['rmse_z_coordinate'] = error.square().mean().sqrt().item()
+        metrics['latent_recovery_note'] = 'Raw coordinates against cached states; no alignment, rotation, scaling or reordering'
     real = reference.flatten(1).numpy()
     fake = observation_space(generated, config).to(torch.float32).flatten(1).numpy()
     directions = np.random.default_rng(seed).normal(size=(real.shape[1], projections))
@@ -233,7 +283,25 @@ def evaluate_baseline(module, x, y, seed=123, n_gen=512, projections=128):
     real_projected, fake_projected = real @ directions, fake @ directions
     metrics['sliced_wasserstein'] = float(np.mean([
         wasserstein_distance(real_projected[:, i], fake_projected[:, i]) for i in range(projections)]))
-    return metrics, generated
+    if config.data.dataset == 'PinWheel':
+        from scipy.optimize import linear_sum_assignment
+        from scipy.spatial.distance import cdist
+        count = min(len(real), len(fake))
+        cost = cdist(real[:count], fake[:count])
+        rows, columns = linear_sum_assignment(cost)
+        metrics['w1_empirical'] = float(cost[rows, columns].mean())
+        metrics['w1_sample_count'] = count
+    return finite_metrics(metrics), generated
+
+
+def finite_metrics(metrics):
+    """Undefined derived metrics are null; model tensors are checked before this."""
+    undefined = [key for key, value in metrics.items() if isinstance(value, (float, np.floating)) and not np.isfinite(value)]
+    for key in undefined:
+        metrics[key] = None
+    if undefined:
+        metrics['undefined_metrics'] = undefined
+    return metrics
 
 
 def synchronize(device):
@@ -251,15 +319,37 @@ class TrainingTimer(pl.Callback):
         self.seconds = 0.
 
     def on_fit_start(self, trainer, pl_module):
-        synchronize(pl_module.device)
+        # Lightning can move the module back to CPU before on_fit_end.
+        self.fit_device = pl_module.device
+        synchronize(self.fit_device)
         self.started = time.perf_counter()
+        self.epochs_completed = 0
+        self.batches_completed = 0
+        if self.fit_device.type == 'cuda':
+            torch.cuda.reset_peak_memory_stats(self.fit_device)
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+        self.batches_completed += 1
+
+    def on_train_epoch_end(self, trainer, pl_module):
+        self.epochs_completed = trainer.current_epoch + 1
 
     def on_fit_end(self, trainer, pl_module):
-        synchronize(pl_module.device)
+        synchronize(self.fit_device)
         self.seconds = time.perf_counter() - self.started
+        self.memory = dict(peak_device_memory_bytes=(torch.cuda.max_memory_allocated(self.fit_device)
+                                                     if self.fit_device.type == 'cuda' else None),
+                           mps_allocated_after_bytes=(torch.mps.current_allocated_memory()
+                                                      if self.fit_device.type == 'mps' else None))
+        self.progress = dict(epochs_completed=self.epochs_completed,
+                             optimizer_steps_completed=getattr(trainer, 'global_step', 0),
+                             train_batches_completed=self.batches_completed,
+                             configured_max_epochs=getattr(trainer, 'max_epochs', None),
+                             stop_reason=('max_steps' if getattr(trainer, 'max_steps', -1) > 0 and trainer.global_step >= trainer.max_steps
+                                          else 'max_epochs' if self.epochs_completed == getattr(trainer, 'max_epochs', None) else 'stopped_before_budget'))
         if self.report_path is not None and trainer.is_global_zero:
             checkpoint = trainer.checkpoint_callback
-            report = dict(self.metadata, training_seconds=self.seconds,
+            report = dict(self.metadata, **self.memory, progress=self.progress, training_seconds=self.seconds,
                           parameters=sum(p.numel() for p in pl_module.parameters()),
                           checkpoint=checkpoint.best_model_path if checkpoint else None,
                           timing_scope='on_fit_start to on_fit_end; includes validation and callback IO')

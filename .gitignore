@@ -1,10 +1,12 @@
 # Data
 data/
 data_test/
+data_final_test/
 
 # Experiment outputs
 exp/
 lightning_logs/
+results/
 
 # Python
 __pycache__/

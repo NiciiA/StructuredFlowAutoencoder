@@ -74,26 +74,9 @@ class LatentDynamicalSystem(nn.Module):
         return zs # (S, n, latent_dim)
 
     def sample(self, n, S, device):
-        """
-        Generate a sequence of latent variables z_1, ..., z_T using reparameterization trick.
-        Parameters:
-        - T: Number of time steps.
-        Returns:
-        - zs: Sequence of latent variables (shape: [T, latent_dim])
-        """
-        zs = torch.zeros((S, n, self.latent_dim), device=device, dtype=self.mu1.dtype)
-        # First latent variable z1 ~ N(mu1, Q1)
-        dist_z1 = self._get_distribution(self.mu1.to(device), self.log_Q1.to(device))
-        zs[0] = dist_z1.sample((n,)).to(device) 
-        # Latent variables z_s+1 ~ N(A * z_s, Q)
-        for s in range(1, S):
-            mus = self.A.to(device).expand(n,self.latent_dim,self.latent_dim) @ zs[s-1].unsqueeze(-1)
-            dist_zs = self._get_distribution(
-                mus.squeeze(), 
-                self.log_Q.to(device))
-            zs[s] = dist_zs.sample().to(device)  # Use rsample for reparameterization
-
-        return zs # (S, n, latent_dim)
+        # Same Gaussian law and random draws, without aliasing MPS view matmuls.
+        with torch.no_grad():
+            return self.rsample(n, S, device)
 
     def _log_prob(self, z_s, z_s_minus_1):
         """
@@ -220,6 +203,7 @@ class fullGauss(nn.Module):
         self._hx_all = None
 
     def _time_embed(self, t, like):
+        t = t.clone() if t.device.type == 'mps' else t
         t_inp = t if t.dim() >= 1 else t.unsqueeze(0)
         temb = timestep_embedding(t_inp, self.dtemb).to(like.device)
         temb = temb.expand(*like.shape[:-1], -1)
@@ -228,6 +212,7 @@ class fullGauss(nn.Module):
     def _scale_embed(self, s, like):
         if self.dsemb == 0:
             return like.new_zeros(*like.shape[:-1], 0)
+        s = s.clone() if s.device.type == 'mps' else s
         s_inp = s if s.dim() >= 1 else s.unsqueeze(0)
         semb = timestep_embedding(s_inp, self.dsemb).to(like.device)
         semb = semb.expand(*like.shape[:-1], -1)

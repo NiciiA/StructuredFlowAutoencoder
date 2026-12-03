@@ -1,4 +1,3 @@
-# Reads the existing processed Kang X and split_B memberships; no new normalization.
 training:
   batch_size: 256
   n_epochs: 200
@@ -21,11 +20,11 @@ data:
 model:
   latent_dim: 32
   hidden_features:
-  - 256
-  - 256
+  - 800
+  - 800
   flow_hidden_features:
-  - 256
-  - 256
+  - 800
+  - 800
 optim:
   lr: 0.001
   weight_decay: 0.0001
@@ -36,3 +35,6 @@ evaluation:
   n_samples: 512
   projections: 128
   split: validation
+budget_source: Local comparable baseline budget; epochs/batch/lr matched to hvg.yml;
+  two hidden layers at the corresponding SFA width are an explicit baseline design,
+  not an author baseline configuration.

@@ -1,0 +1,41 @@
+# Project runtime; pip keeps installed versions that satisfy these requirements.
+torch>=2.2.2
+torchvision>=0.17.2
+pytorch-lightning>=2.4.0
+torchmetrics>=1.4.2
+torchdiffeq>=0.2.4
+numpy>=1.26.4
+scipy>=1.12.0
+scikit-learn>=1.4.2
+pandas>=2.2.0
+matplotlib>=3.8.2
+Pillow>=10.2.0
+PyYAML>=6.0.1
+POT>=0.9.3
+tensorboard>=2.16.2
+torch-fidelity>=0.3.0
+-r requirements-experiments.txt
+
+# Audited macOS versions from the original Python 3.9.18 environment.
+# Python 3.9-3.12 is supported; .venv uses standalone Python 3.12.3.
+# These pins do not replace Colab's Linux/CUDA packages.
+torch==2.2.2; sys_platform == "darwin"
+torchvision==0.17.2; sys_platform == "darwin"
+pytorch-lightning==2.4.0; sys_platform == "darwin"
+torchmetrics==1.4.2; sys_platform == "darwin"
+torchdiffeq==0.2.4; sys_platform == "darwin"
+numpy==1.26.4; sys_platform == "darwin"
+scipy==1.12.0; sys_platform == "darwin"
+scikit-learn==1.4.2; sys_platform == "darwin"
+pandas==2.2.0; sys_platform == "darwin"
+matplotlib==3.8.2; sys_platform == "darwin"
+Pillow==10.2.0; sys_platform == "darwin"
+PyYAML==6.0.1; sys_platform == "darwin"
+POT==0.9.3; sys_platform == "darwin"
+tensorboard==2.16.2; sys_platform == "darwin"
+torch-fidelity==0.3.0; sys_platform == "darwin"
+anndata==0.10.9; sys_platform == "darwin"
+scanpy==1.10.3; sys_platform == "darwin"
+numba==0.60.0; sys_platform == "darwin"
+h5py==3.10.0; sys_platform == "darwin"
+seaborn==0.13.2; sys_platform == "darwin"

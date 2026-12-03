@@ -1,4 +1,3 @@
-# Joint MLP over each complete S-frame window, split by source trajectory; no LDS prior.
 training:
   batch_size: 64
   n_epochs: 301
@@ -28,11 +27,11 @@ data:
 model:
   latent_dim: 32
   hidden_features:
-  - 256
-  - 256
+  - 1024
+  - 1024
   flow_hidden_features:
-  - 256
-  - 256
+  - 1024
+  - 1024
 optim:
   lr: 0.0008
   weight_decay: 0.0001
@@ -43,3 +42,6 @@ evaluation:
   n_samples: 128
   projections: 128
   split: validation
+budget_source: Local comparable baseline budget; epochs/batch/lr matched to pendulum.yml;
+  two hidden layers at the corresponding SFA width are an explicit baseline design,
+  not an author baseline configuration.

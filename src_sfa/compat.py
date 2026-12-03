@@ -1,5 +1,6 @@
 """Local dtype/device handling for the runners and ODE solvers."""
 
+import os
 import torch
 import pytorch_lightning as pl
 from pytorch_lightning.strategies import DDPStrategy
@@ -7,7 +8,16 @@ from torch.distributions import Normal
 from torchdiffeq import odeint as _odeint, odeint_adjoint as _odeint_adjoint
 
 
-def select_device():
+def select_device(requested=None):
+    requested = requested or os.environ.get('SFA_DEVICE', 'auto')
+    if requested not in ('auto', 'cpu', 'cuda', 'mps'):
+        raise ValueError(f'Unsupported device: {requested}')
+    if requested != 'auto':
+        if requested == 'cuda' and not torch.cuda.is_available():
+            raise RuntimeError('CUDA requested but unavailable')
+        if requested == 'mps' and not torch.backends.mps.is_available():
+            raise RuntimeError('MPS requested but unavailable')
+        return torch.device(requested)
     if torch.cuda.is_available():
         return torch.device("cuda")
     if torch.backends.mps.is_available():
@@ -95,3 +105,14 @@ def odeint_adjoint(func, y0, t, **kwargs):
                   if not key.startswith("adjoint_")}
         return odeint(func, y0, t, **kwargs)
     return _odeint_adjoint(func, y0, t, **_ode_kwargs(y0, kwargs, adjoint=True))
+
+
+def trainer_runtime_kwargs(args):
+    kwargs = {}
+    if getattr(args, 'record_comparison', False):
+        from pytorch_lightning.loggers import CSVLogger
+        kwargs.update(default_root_dir=args.log_path, logger=CSVLogger(args.log_path, name='metrics'))
+    if getattr(args, 'smoke_test', False):
+        kwargs.update(max_steps=2, limit_train_batches=2, limit_val_batches=1,
+                      num_sanity_val_steps=0, enable_progress_bar=False, log_every_n_steps=1)
+    return kwargs

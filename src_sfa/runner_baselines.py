@@ -12,9 +12,10 @@ from torch.utils.data import DataLoader
 
 from callbacks import PlotLossCallback
 from compat import DeviceLightningModule, floating_dtype, trainer_device_kwargs
-from dataloader.dataloader_mnist import get_mnist
+from dataloader.dataloader_mnist import get_mnist, mnist_split_kwargs
 from dataloader.dataloader_pinwheel import get_dataset
 from models.baselines import VAE, LatentFM, FlowMatching
+from models.structured_vae import MixtureSVAE, GLDSVAE
 from utils import dict2namespace
 
 
@@ -39,11 +40,11 @@ def baseline_dataloaders(config, data_root='data'):
     if data.dataset == 'MNIST':
         train, val, train_sampler, val_sampler = get_mnist(
             data.n_classes, data_root, data.samplesize, data.test_samplesize,
-            logtran=data.logit_transform)
+            logtran=data.logit_transform, validation_seed=getattr(data, 'validation_seed', None), **mnist_split_kwargs(data))
         train_loader = DataLoader(train, batch_size=config.training.batch_size,
                                   sampler=train_sampler, num_workers=data.num_workers)
         val_loader = DataLoader(val, batch_size=config.training.batch_size,
-                                sampler=val_sampler, num_workers=data.num_workers, drop_last=True)
+                                sampler=val_sampler, num_workers=data.num_workers, drop_last=not getattr(data, 'full_training_pool', False))
     elif data.dataset == 'PinWheel':
         train, val = get_dataset(data.n_classes, data_root, data.samplesize, data.test_samplesize)
         train_loader = DataLoader(train, batch_size=config.training.batch_size, shuffle=True,
@@ -78,6 +79,20 @@ class BaselineLightningModule(DeviceLightningModule):
                                   model.flow_hidden_features)
             self.model.autoencoder.requires_grad_(self.stage == 'autoencoder')
             self.model.flow.requires_grad_(self.stage == 'flow')
+        elif kind == 'mixture_svae':
+            if data.dataset not in ('PinWheel', 'MNIST'):
+                raise ValueError('Mixture-SVAE supports Pinwheel and MNIST')
+            self.model = MixtureSVAE(input_dim, model.latent_dim, model.components, model.hidden_features,
+                                     encoder_hidden_features=model.encoder_hidden_features,
+                                     assignment_hidden_features=model.assignment_hidden_features,
+                                     activation=model.activation, alpha=model.alpha,
+                                     prior_radius=model.prior_radius, prior_scale=model.prior_scale,
+                                     temperature=model.temperature)
+        elif kind == 'gld_svae':
+            if data.dataset != 'PENDULUM':
+                raise ValueError('GLD-SVAE supports Pendulum trajectories')
+            self.model = GLDSVAE(data.channel * data.p ** 2, model.latent_dim, model.hidden_features,
+                                 context_dim=model.context_dim, position_dim=model.position_dim)
         elif kind == 'fm':
             self.model = FlowMatching(input_dim, model.flow_hidden_features)
         else:
@@ -85,13 +100,19 @@ class BaselineLightningModule(DeviceLightningModule):
         self.to(dtype=floating_dtype(self.config.device))
 
     def forward(self, x):
+        if self.kind in ('mixture_svae', 'gld_svae'):
+            return self.compute_loss(x)[0]
         if self.kind == 'vae':
             return self.model(x)
         if self.kind == 'latentfm':
             return self.model.autoencoder(x)
         raise ValueError('Unconditional FM has no reconstruction forward pass; use generate()')
 
-    def compute_loss(self, x):
+    def compute_loss(self, x, indices=None):
+        if self.kind == 'mixture_svae':
+            return self.model.loss(x)
+        if self.kind == 'gld_svae':
+            return self.model.loss(x, indices)
         if self.kind == 'vae':
             loss, reconstruction, kl = self.model.loss(x)
             return loss, {'reconstruction_loss': reconstruction, 'kl_loss': kl}
@@ -107,14 +128,16 @@ class BaselineLightningModule(DeviceLightningModule):
         return loss, {}
 
     def training_step(self, batch, batch_idx):
-        loss, components = self.compute_loss(batch[0])
+        loss, components = self.compute_loss(batch[0], batch[2] if len(batch) > 2 else None)
+        if self.kind == 'mixture_svae' and not torch.isfinite(loss):
+            raise FloatingPointError('Non-finite Mixture-SVAE training loss; preserving the last valid checkpoint')
         self.log('train_loss', loss, on_step=True, on_epoch=True, prog_bar=True, sync_dist=True)
         for name, value in components.items():
             self.log('train_' + name, value, on_epoch=True, sync_dist=True)
         return loss
 
     def validation_step(self, batch, batch_idx):
-        loss, components = self.compute_loss(batch[0])
+        loss, components = self.compute_loss(batch[0], batch[2] if len(batch) > 2 else None)
         self.log('val_loss', loss, on_epoch=True, prog_bar=True, sync_dist=True)
         for name, value in components.items():
             self.log('val_' + name, value, on_epoch=True, sync_dist=True)
@@ -123,6 +146,8 @@ class BaselineLightningModule(DeviceLightningModule):
         return loss
 
     def on_validation_epoch_end(self):
+        if not getattr(self.config.training, 'snapshot_sampling', True):
+            return
         if self.trainer.sanity_checking or not self.trainer.is_global_zero:
             return
         if self.current_epoch % self.config.training.snapshot_freq != 0:
@@ -139,6 +164,10 @@ class BaselineLightningModule(DeviceLightningModule):
                                  lr=self.config.optim.lr, weight_decay=self.config.optim.weight_decay)
 
     def encode(self, x):
+        if self.kind == 'mixture_svae':
+            return self.model.encode(x)
+        if self.kind == 'gld_svae':
+            return self.latent_trajectory(x, sample=False).flatten(1)
         if self.kind == 'vae':
             return self.model.encode(x)[0]
         if self.kind == 'latentfm':
@@ -149,12 +178,56 @@ class BaselineLightningModule(DeviceLightningModule):
         z = self.encode(x)
         if z is None:
             return None
+        if self.kind == 'mixture_svae':
+            return self.model.observation(z)[0].reshape_as(x)
+        if self.kind == 'gld_svae':
+            return self.model.observation(z.reshape(len(x), x.shape[1], -1))[0].reshape_as(x)
         decoder = self.model.decoder if self.kind == 'vae' else self.model.autoencoder.decoder
         return decoder(z).reshape_as(x)
 
+    def class_probabilities(self, x):
+        if self.kind == 'mixture_svae':
+            return self.model.posterior(x)[0].softmax(-1)
+        return None
+
+    def latent_trajectory(self, x, sample=True):
+        if self.kind != 'gld_svae':
+            return None
+        return self.model.posterior(x, sample=sample, indices=getattr(self, 'evaluation_indices', None))[0]
+
+    def sample_posterior(self, x):
+        if self.kind == 'mixture_svae':
+            return self.model.sample_posterior(x)
+        if self.kind == 'gld_svae':
+            return self.latent_trajectory(x, sample=True).flatten(1)
+        if self.kind == 'vae':
+            mean, log_var = self.model.encode(x)
+            return mean + (.5 * log_var).exp() * torch.randn_like(mean)
+        return self.encode(x)
+
+    def decode_latent(self, z, noise):
+        if self.kind == 'gld_svae':
+            mean, scale = self.model.observation(z.reshape(len(noise), noise.shape[1], -1))
+            return (mean + scale * noise.flatten(2)).reshape_as(noise)
+        if self.kind == 'mixture_svae':
+            mean, scale = self.model.observation(z)
+            return (mean + scale * noise.flatten(1)).reshape_as(noise)
+        decoder = self.model.decoder if self.kind == 'vae' else self.model.autoencoder.decoder
+        mean = decoder(z).reshape_as(noise)
+        return mean + noise if self.kind == 'vae' else mean
+
+    def posterior_predictive(self, x):
+        if self.kind in ('fm', 'latentfm'):
+            return None
+        return self.decode_latent(self.sample_posterior(x), torch.randn_like(x))
+
     @torch.no_grad()
     def generate(self, n):
-        if self.kind == 'vae':
+        if self.kind == 'mixture_svae':
+            x = self.model.generate(n)
+        elif self.kind == 'gld_svae':
+            x = self.model.generate(n, self.config.data.S)
+        elif self.kind == 'vae':
             z = torch.randn(n, self.config.model.latent_dim, device=self.device, dtype=self.dtype)
             x = self.model.decoder(z)
         elif self.kind == 'latentfm':
@@ -202,6 +275,8 @@ class BaselineRunner:
             self.config.sample.steps = 4
         self.config_dict = config_dict(self.config)
         self.phase_seconds = {}
+        self.phase_memory = {}
+        self.phase_progress = {}
 
     def fit_stage(self, module, stage, epochs, train_loader, val_loader, resume=None):
         directory = self.log_path / 'autoencoder' if stage == 'autoencoder' else self.log_path
@@ -219,11 +294,13 @@ class BaselineRunner:
         trainer = pl.Trainer(**kwargs)
         trainer.fit(module, train_loader, val_loader, ckpt_path=resume)
         self.phase_seconds[stage] = timer.seconds
+        self.phase_memory[stage] = timer.memory
+        self.phase_progress[stage] = timer.progress
         return checkpoint.best_model_path, trainer
 
     def train(self):
-        data_root = 'data'
-        if getattr(self.args, 'smoke_test', False) and self.config.data.dataset == 'PinWheel':
+        data_root = getattr(self.config.data, 'root', 'data')
+        if getattr(self.args, 'smoke_test', False) and self.config.data.dataset == 'PinWheel' and not hasattr(self.config.data, 'root'):
             data_root = str(self.log_path / 'smoke_data')
         train_loader, val_loader = baseline_dataloaders(self.config, data_root)
         self.config_dict = config_dict(self.config)
@@ -260,11 +337,12 @@ class BaselineRunner:
             summary = dict(kind=self.kind, dataset=self.config.data.dataset, seed=self.args.seed,
                            config=self.config_dict, checkpoint=str(Path(best).resolve()),
                            parameters=sum(p.numel() for p in module.parameters()),
-                           phase_seconds=times, training_seconds=sum(times.values()),
+                           phase_seconds=times, phase_memory=self.phase_memory, phase_progress=self.phase_progress, training_seconds=sum(times.values()),
                            timing_scope='on_fit_start to on_fit_end; includes validation and callback IO',
                            device=str(self.config.device), smoke_test=getattr(self.args, 'smoke_test', False))
             summary_file.write_text(json.dumps(summary, indent=2) + '\n')
-            self.sample(best)
+            if not getattr(self.args, 'defer_evaluation', False):
+                self.sample(best)
 
     def sample(self, checkpoint=None):
         from evaluation_baselines import evaluate_baseline, evaluation_data, save_samples, save_latent_plot
@@ -287,7 +365,10 @@ class BaselineRunner:
                 setattr(evaluation_config.data, name, getattr(self.config.data, name))
         evaluation_config.evaluation = self.config.evaluation
         module.config.evaluation = self.config.evaluation
-        x, y = evaluation_data(evaluation_config, self.args.seed, limit)
+        batch = evaluation_data(evaluation_config, self.args.seed, limit, return_indices=True)
+        x, y = batch[:2]
+        if len(batch) == 3:
+            module.evaluation_indices = batch[2]
         metrics, samples = evaluate_baseline(module, x, y, self.args.seed,
                                              self.config.sample.n_gen,
                                              self.config.evaluation.projections)
@@ -308,3 +389,11 @@ class LatentFMRunner(BaselineRunner):
 
 class FMRunner(BaselineRunner):
     kind = 'fm'
+
+
+class MixtureSVAERunner(BaselineRunner):
+    kind = 'mixture_svae'
+
+
+class GLDSVAERunner(BaselineRunner):
+    kind = 'gld_svae'

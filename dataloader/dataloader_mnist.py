@@ -78,7 +78,34 @@ class StratifiedSampler(Sampler):
         return self.samples_per_class * len(self.indices_per_class)
 
 
-def get_mnist(num_classes, dat_dir, num_per_class, num_per_class_test, download=True, logtran=True, split="mnist", replace=False):
+def mnist_holdout_indices(dataset, num_classes, validation_per_class, seed):
+    """Opt-in fixed validation / disjoint final test membership in the existing pool."""
+    labels = np.asarray(dataset.targets)
+    random = np.random.default_rng(seed)
+    validation, test = [], []
+    for label in range(num_classes):
+        indices = random.permutation(np.flatnonzero(labels == label))
+        if validation_per_class >= len(indices):
+            raise ValueError('Validation must leave final held-out images for every class')
+        validation.extend(indices[:validation_per_class].tolist())
+        test.extend(indices[validation_per_class:].tolist())
+    return validation, test
+
+
+def official_train_indices(dataset, seed, validation_size=6000):
+    """Fixed split of the official training pool; never uses official test images."""
+    if len(dataset) != 60000 or not 0 < validation_size < 60000:
+        raise ValueError('The proposal split requires the complete 60,000-image MNIST training pool')
+    indices = np.random.default_rng(seed).permutation(60000)
+    return indices[validation_size:].tolist(), indices[:validation_size].tolist()
+
+
+def mnist_split_kwargs(data):
+    return dict(train_validation_seed=getattr(data, 'train_validation_seed', None),
+                full_training_pool=getattr(data, 'full_training_pool', True))
+
+
+def get_mnist(num_classes, dat_dir, num_per_class, num_per_class_test, download=True, logtran=True, split="mnist", replace=False, validation_seed=None, train_validation_seed=None, full_training_pool=True):
     if not logtran:
         tran = transforms.Compose([
             # transforms.Resize((14, 14)),  # Pad 2 pixels on each side (left, top, right, bottom)
@@ -105,9 +132,20 @@ def get_mnist(num_classes, dat_dir, num_per_class, num_per_class_test, download=
                                transform=tran
                                )
 
+    if train_validation_seed is not None:
+        train_ids, validation_ids = official_train_indices(train_dataset, train_validation_seed)
+        if not full_training_pool:
+            labels = np.asarray(train_dataset.targets)
+            train_ids = [i for label in range(num_classes) for i in np.asarray(train_ids)[labels[train_ids] == label][:num_per_class]]
+            validation_ids = [i for label in range(num_classes) for i in np.asarray(validation_ids)[labels[validation_ids] == label][:num_per_class_test]]
+        return train_dataset, train_dataset, torch.utils.data.SubsetRandomSampler(train_ids), torch.utils.data.SubsetRandomSampler(validation_ids)
+
     train_sampler = StratifiedSampler(num_classes, train_dataset, samples_per_class=num_per_class, split=split)
     test_sampler = StratifiedSampler(num_classes, test_dataset, samples_per_class=num_per_class_test, split=split)
 
+    if validation_seed is not None:
+        validation_indices, _ = mnist_holdout_indices(test_dataset, num_classes, num_per_class_test, validation_seed)
+        test_sampler = torch.utils.data.SubsetRandomSampler(validation_indices)
     return train_dataset, test_dataset, train_sampler, test_sampler
 
 

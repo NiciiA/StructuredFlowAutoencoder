@@ -1,4 +1,4 @@
-from compat import DeviceLightningModule, floating_dtype, prepare_models, trainer_device_kwargs
+from compat import DeviceLightningModule, floating_dtype, prepare_models, trainer_device_kwargs, trainer_runtime_kwargs
 import os
 import itertools
 import numpy as np
@@ -67,7 +67,8 @@ class LightningModule(DeviceLightningModule):
 		self.flow_matching_loss = FlowMatchingLoss(
 			self.vt, self.rt, self.priorz,
 			fixz=self.config.flow.fix_z,
-			alpha=getattr(self.config.training, 'alpha', 0.001))
+			alpha=getattr(self.config.training, 'alpha', 0.001),
+			estimator=getattr(self.config, 'scfm_estimator', 'single'))
 
 	def training_step(self, batch, batch_idx):
 		# print("train")
@@ -105,13 +106,16 @@ class LightningModule(DeviceLightningModule):
 	    
 
 	def on_validation_epoch_end(self):
+		if not getattr(self.config.training, 'snapshot_sampling', True):
+			self.last_validation_batch = None
+			return
 		# print(self.last_validation_batch)
 		if self.last_validation_batch is not None:
 			X = self.last_validation_batch["X"]
 			y = self.last_validation_batch["y"]
 
 			if self.current_epoch % self.config.training.snapshot_freq == 0:
-				if self.args.config == "mnist.yml":
+				if self.config.data.dataset == "MNIST":
 					self.generate_img(X, y, latent=True)
 				else:
 					# self.generate()
@@ -144,7 +148,7 @@ class LightningModule(DeviceLightningModule):
 			lr_scheduler=cosineScheduler,
 			warmup_steps=5,
 			warmup_start_lr=0.00001,
-			len_loader=self.config.data.samplesize//self.config.training.batch_size
+			len_loader=1 if getattr(self.config.training, 'epoch_scheduler', False) else self.config.data.samplesize//self.config.training.batch_size
 			)
 
 		return [optimizer], [
@@ -535,7 +539,7 @@ class PinWheelRunner():
 		self.d = self.config.flow.z_dim
 		self.p = self.config.data.size
 
-		self.vt = LLK(self.config.data.size, self.config.flow.z_dim, model="mlp", hidden_features=[self.config.model.ngf]*5).to(device=self.config.device, dtype=floating_dtype(self.config.device))
+		self.vt = LLK(self.config.data.size, self.config.flow.z_dim, model="mlp", hidden_dim=self.config.data.size, hidden_features=[self.config.model.ngf]*5).to(device=self.config.device, dtype=floating_dtype(self.config.device))
 		if self.config.flow.fix_z:
 			self.rt = GaussianPrior(
 				self.config.data.size, self.d, hidden_features=[self.config.flow.ngf]*1,
@@ -570,12 +574,13 @@ class PinWheelRunner():
 			max_epochs=self.config.training.n_epochs, 
 			# accelerator='gpu',
 			**trainer_device_kwargs(),
+			**trainer_runtime_kwargs(self.args),
 			callbacks=[checkpoint_callback, plot_llk_callback, plot_loss_callback]
 		)
 
 	def train(self):
 		# load data
-		dataset, test_dataset = get_dataset(self.config.data.n_classes, "data", self.config.data.samplesize, self.config.data.test_samplesize)
+		dataset, test_dataset = get_dataset(self.config.data.n_classes, getattr(self.config.data, "root", "data"), self.config.data.samplesize, self.config.data.test_samplesize)
 		train_dataloader = DataLoader(dataset, batch_size=self.config.training.batch_size, shuffle=True,
 								num_workers=self.config.data.num_workers)
 		val_dataloader = DataLoader(test_dataset, batch_size=self.config.training.batch_size, shuffle=True,
@@ -668,17 +673,20 @@ class MNISTRunner():
 			max_epochs=self.config.training.n_epochs, 
 			# accelerator='gpu',
 			**trainer_device_kwargs(),
+			**trainer_runtime_kwargs(self.args),
 			callbacks=[plot_loss_callback, plot_llk_callback, self.checkpoint_callback]
 		)
 
 	def train(self):
 		# load data
 		dataset, val_dataset, sampler, val_sampler = get_mnist(
-			self.config.data.n_classes, "data", self.config.data.samplesize, self.config.data.test_samplesize)
+			self.config.data.n_classes, "data", self.config.data.samplesize, self.config.data.test_samplesize,
+			validation_seed=getattr(self.config.data, 'validation_seed', None), **mnist_split_kwargs(self.config.data))
 		train_dataloader = DataLoader(dataset, batch_size=self.config.training.batch_size,
 		                    num_workers=self.config.data.num_workers, sampler=sampler)
+		self.config.data.train_count = len(sampler)
 		val_dataloader = DataLoader(val_dataset, batch_size=self.config.training.batch_size, 
-		                     num_workers=self.config.data.num_workers, sampler=val_sampler, drop_last=True)
+		                     num_workers=self.config.data.num_workers, sampler=val_sampler, drop_last=not getattr(self.config.data, 'full_training_pool', False))
 		# Initialize the Lightning model
 		model = LightningModule(self.vt, self.rt, self.priorz, self.config, self.args)
 		# Run the training loop
@@ -774,15 +782,21 @@ class HVGRunner():
 			max_epochs=self.config.training.n_epochs, 
 			# accelerator='gpu',
 			**trainer_device_kwargs(),
+			**trainer_runtime_kwargs(self.args),
 			callbacks=[plot_loss_callback, plot_llk_callback, self.checkpoint_callback]
 		)
 
 
 	def train(self):
 		# load data
-		train_dataloader, val_dataloader, _ = get_hvg_dataloaders(
-			dat_dir="data", batch_size= self.config.training.batch_size,
-			num_workers=self.config.data.num_workers)
+		if getattr(self.config.data, 'dataset', '') == 'RNA':
+			from dataloader.dataloader_baselines import extended_dataloaders
+			train_dataloader, val_dataloader = extended_dataloaders(self.config)
+			self.config.data.train_count = len(train_dataloader.dataset)
+		else:
+			train_dataloader, val_dataloader, _ = get_hvg_dataloaders(
+				dat_dir="data", batch_size=self.config.training.batch_size,
+				num_workers=self.config.data.num_workers)
 
 		model = LightningModule(self.vt, self.rt, self.priorz, self.config, self.args)
 		# Run the training loop

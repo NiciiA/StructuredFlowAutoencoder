@@ -11,7 +11,7 @@ import torch
 import yaml
 
 from compat import select_device, floating_dtype
-from evaluation_baselines import evaluation_data, evaluate_baseline, evaluation_seed, save_latent_plot
+from evaluation_baselines import evaluation_data, evaluate_baseline, evaluation_seed, save_latent_plot, finite_metrics
 from runner_baselines import BaselineLightningModule, config_dict
 from utils import dict2namespace
 
@@ -25,7 +25,7 @@ class SFAEvaluation:
         self.device, self.dtype = module.device, module.dtype
         self.indices = None
 
-    def trajectory_latent(self, x):
+    def trajectory_latent(self, x, deterministic=False):
         sequence = x.transpose(0, 1).contiguous()
         # Under no_grad, rsample has the same Gaussian law; its cloned recurrence
         # also avoids the older MPS backend view issue in the legacy sample path.
@@ -35,15 +35,43 @@ class SFAEvaluation:
             # Older MPS cannot embed nonzero-offset row views of the time grid.
             indices = [step.clone() for step in indices]
         observations = sequence if self.config.flow.cnn else sequence.flatten(2)
-        return self.module.rt.decode_sequence(prior, observations, indices=indices)
+        return self.module.rt.decode_sequence(prior, observations, indices=indices, deterministic=deterministic)
+
+    def latent_trajectory(self, x, sample=True):
+        if self.config.data.dataset != 'PENDULUM':
+            return None
+        return self.trajectory_latent(x, deterministic=not sample).transpose(0, 1)
+
+    def class_probabilities(self, x):
+        if not self.mixture:
+            return None
+        logits, _ = self.module.Rt.rsample(x.flatten(1), x.new_tensor(0.))
+        temperature = 1. if getattr(self.config.flow, 'posterior_conditioning', 'logits') == 'categorical' else self.module.beta
+        return (logits / temperature).softmax(-1)
+
+    def sample_posterior(self, x):
+        return self.encode(x)
+
+    def posterior_predictive(self, x):
+        return self.reconstruct(x)
+
+    def decode_latent(self, z, noise):
+        if self.config.data.dataset == 'PENDULUM':
+            states = z.reshape(len(noise), noise.shape[1], -1).transpose(0, 1).contiguous()
+            indices = self.indices.to(device=self.device, dtype=self.dtype).T.contiguous() if self.indices is not None else None
+            if indices is not None and self.device.type == 'mps':
+                indices = [step.clone() for step in indices]
+            return self.module.vt.decode_sequence(noise.transpose(0, 1).contiguous(), states, indices=indices).transpose(0, 1)
+        return self.module.vt.decode(noise, z)
 
     def encode(self, x):
         if self.config.data.dataset == 'PENDULUM':
             return self.trajectory_latent(x).transpose(0, 1).flatten(1)
         flat = x.flatten(1)
         if self.mixture:
-            logits, _ = self.module.Rt.rsample(flat, x.new_tensor(0.))
-            return self.module.rt.sample(logits, flat)
+            logits, choice = self.module.Rt.rsample(flat, x.new_tensor(0.))
+            context = choice if getattr(self.config.flow, 'posterior_conditioning', 'logits') == 'categorical' else logits
+            return self.module.rt.sample(context, flat)
         if self.config.flow.fix_z:
             return self.module.rt.sample(flat)
         return self.module.rt.decode(self.module.priorz.sample((len(x),)), flat)
@@ -67,6 +95,8 @@ class SFAEvaluation:
             return self.module.vt.decode_sequence(noise, z).transpose(0, 1)
         if self.mixture:
             logits = self.module.priorpi.sample((n,))
+            if getattr(self.config.flow, 'posterior_conditioning', 'logits') == 'categorical':
+                _, logits = self.module.Rt.rsample(None, logits.new_tensor(0.), logits=logits)
             z = self.module.priorz.sample(logits, (1,))
         else:
             z = self.module.priorz.sample((n,))
@@ -105,7 +135,7 @@ def load_sfa(checkpoint, config, runner_name):
 
 
 def compare(checkpoints, output, seed=123, max_samples=512, n_gen=512, projections=128,
-            sfa_checkpoint=None, sfa_config=None, sfa_runner=None, sfa_training_seconds=None, split=None):
+            sfa_checkpoint=None, sfa_config=None, sfa_runner=None, sfa_training_seconds=None, split=None, figures_dir=None, diagnostics=False, gradient_repeats=8):
     if not checkpoints and not sfa_checkpoint:
         raise ValueError('Provide at least one baseline or SFA checkpoint')
     device = select_device()
@@ -151,8 +181,6 @@ def compare(checkpoints, output, seed=123, max_samples=512, n_gen=512, projectio
         modules.append((sfa_runner, adapter, sfa_checkpoint, summary))
     config = modules[-1][1].config if sfa_checkpoint else modules[0][1].config
     if split is not None:
-        if config.data.dataset not in ('RNA', 'PENDULUM'):
-            raise ValueError('--split is for explicit RNA/Pendulum held-out splits')
         config.evaluation.split = split
     def signature(cfg):
         data = cfg.data
@@ -169,6 +197,8 @@ def compare(checkpoints, output, seed=123, max_samples=512, n_gen=512, projectio
             module.config.evaluation = config.evaluation
         if isinstance(module, SFAEvaluation) and len(batch) == 3:
             module.indices = batch[2]
+        elif len(batch) == 3:
+            module.evaluation_indices = batch[2].to(device=module.device, dtype=module.dtype)
         if config.data.dataset in ('RNA', 'PENDULUM'):
             old_manifest = config_dict(getattr(module.config.data, 'split_manifest', {}))
             shared_manifest = config_dict(config.data.split_manifest)
@@ -181,6 +211,17 @@ def compare(checkpoints, output, seed=123, max_samples=512, n_gen=512, projectio
     rows = []
     for name, module, checkpoint, summary in modules:
         metrics, _ = evaluate_baseline(module, x, y, seed, n_gen, projections)
+        if diagnostics:
+            from diagnostics import latent_use_diagnostics
+            metrics.update(latent_use_diagnostics(module, x, seed))
+            if isinstance(module, SFAEvaluation) and config.data.dataset in ('PinWheel', 'MNIST'):
+                from scfm import gradient_variability
+                metrics.update(gradient_variability(module.module, x[:min(len(x), 16)].to(
+                    device=module.device, dtype=module.dtype), seed, gradient_repeats))
+        if figures_dir is not None:
+            from diagnostics import save_diagnostics
+            destination = Path(figures_dir) / name if len(modules) > 1 else Path(figures_dir)
+            save_diagnostics(module, x, y, destination, seed)
         parameters = module.module.parameters() if isinstance(module, SFAEvaluation) else module.parameters()
         row = dict(model=name, checkpoint=str(Path(checkpoint).resolve()),
                    parameters=sum(p.numel() for p in parameters),
@@ -193,7 +234,7 @@ def compare(checkpoints, output, seed=123, max_samples=512, n_gen=512, projectio
                    training_samples_per_class=(module.config.data.samplesize if config.data.dataset in ('PinWheel', 'MNIST') else None),
                    validation_samples_per_class=(module.config.data.test_samplesize if config.data.dataset in ('PinWheel', 'MNIST') else None),
                    split_manifest=json.dumps(config_dict(getattr(module.config.data, 'split_manifest', {})), sort_keys=True),
-                   **metrics)
+                   **finite_metrics(metrics))
         save_latent_plot(module, x, y, Path(output).parent / (Path(output).stem + f'_{len(rows)}_{name}_latent.png'), seed)
         rows.append(row)
     output = Path(output)
@@ -202,7 +243,7 @@ def compare(checkpoints, output, seed=123, max_samples=512, n_gen=512, projectio
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    output.with_suffix('.json').write_text(json.dumps(rows, indent=2) + '\n')
+    output.with_suffix('.json').write_text(json.dumps(rows, indent=2, allow_nan=False) + '\n')
     for row in rows:
         print(json.dumps(row, indent=2))
     return rows
@@ -215,6 +256,9 @@ def main():
     parser.add_argument('--sfa-config', help='Original YAML used for the SFA checkpoint')
     parser.add_argument('--sfa-runner', choices=['pinwheel', 'mnist', 'pinwheel_mixture', 'mnist_mixture', 'hvg', 'pendulum'])
     parser.add_argument('--sfa-training-seconds', type=float, help='Optional measured time for an older SFA run')
+    parser.add_argument('--figures-dir')
+    parser.add_argument('--diagnostics', action='store_true')
+    parser.add_argument('--gradient-repeats', type=int, default=8)
     parser.add_argument('--split', choices=['validation', 'test'], help='Explicit RNA/Pendulum held-out split')
     parser.add_argument('--seed', type=int, default=123)
     parser.add_argument('--max-samples', type=int, default=512)

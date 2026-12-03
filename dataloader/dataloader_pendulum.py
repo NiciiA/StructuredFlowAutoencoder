@@ -34,7 +34,7 @@ inv_transform = transforms.Compose([
 class PENDULUM(Dataset):
     def __init__(self, N, p, S, dat_dir, window_size=9, stride=1, use_sliding_window=True, 
                  samples_per_batch=64, batch_from_same_trajectory=False,
-                 state_dim=2, gen=False, plot=False, seed=111, transform=None):
+                 state_dim=2, gen=False, plot=False, seed=42, transform=None):
         self.N = N
         self.n = state_dim  # latent dim
         self.p = p  # ambient dim
@@ -94,7 +94,7 @@ class PENDULUM(Dataset):
         pend_params[Pendulum.LENGTH_KEY] = .12 # .09
         pendulum = Pendulum(self.p, observation_mode=Pendulum.OBSERVATION_MODE_LINE,
                         transition_noise_std=0., observation_noise_std=1e-5,
-                        seed=42, pendulum_params=pend_params,
+                        seed=self.seed, pendulum_params=pend_params,
                         state_dim=self.n)
 
         obs, targets, _, _ = pendulum.sample_data_set(self.N, self.S, full_targets=False)

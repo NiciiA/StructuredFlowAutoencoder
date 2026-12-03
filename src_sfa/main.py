@@ -29,6 +29,9 @@ RUNNERS = {
     "mnist_latentfm": ("runner_baselines", "LatentFMRunner"),
     "pinwheel_fm": ("runner_baselines", "FMRunner"),
     "mnist_fm": ("runner_baselines", "FMRunner"),
+    "pinwheel_mixture_svae": ("runner_baselines", "MixtureSVAERunner"),
+    "mnist_mixture_svae": ("runner_baselines", "MixtureSVAERunner"),
+    "pendulum_gld_svae": ("runner_baselines", "GLDSVAERunner"),
     "hvg_vae": ("runner_baselines", "VAERunner"),
     "hvg_latentfm": ("runner_baselines", "LatentFMRunner"),
     "hvg_fm": ("runner_baselines", "FMRunner"),
@@ -73,6 +76,9 @@ def parse_args_and_config():
     parser.add_argument('-i', '--image_folder', type=str, default='data', help="The folder name of samples")
     parser.add_argument('--ni', action='store_true', help="No interaction. Suitable for Slurm Job launcher")
 
+    parser.add_argument('--defer-evaluation', action='store_true', help='Train only; evaluate the checkpoint separately')
+    parser.add_argument('--device', choices=['auto', 'cuda', 'mps', 'cpu'])
+    parser.add_argument('--scfm-estimator', choices=['single', 'mean4', 'cross'])
     parser.add_argument('--checkpoint', help='Baseline checkpoint for --sample/--test')
     parser.add_argument('--smoke-test', action='store_true', help='Small baseline run; leaves YAML unchanged')
     parser.add_argument('--evaluation-split', choices=['validation', 'test'], help='Held-out RNA/Pendulum baseline split')
@@ -88,6 +94,8 @@ def parse_args_and_config():
     with open(os.path.join('configs', args.config), 'r') as f:
         config = yaml.load(f, Loader=yaml.SafeLoader)
     new_config = dict2namespace(config)
+    if args.scfm_estimator is not None:
+        new_config.scfm_estimator = args.scfm_estimator
 
     # Auto-derive model.cnn (image data flag) from dataset name
     IMAGE_DATASETS = {'MNIST', 'EMNIST', 'CIFAR10', 'CIFAR100'}
@@ -187,7 +195,8 @@ def parse_args_and_config():
                     os.makedirs(args.image_folder)
 
     # add device
-    device = select_device()
+    device = select_device(args.device)
+    os.environ['SFA_DEVICE'] = str(device)
     logging.info("Using device: {}".format(device))
     new_config.device = device
 
@@ -243,6 +252,8 @@ def main():
             raise NotImplementedError("Implement FID.")
         else:
             runner.train()
+            if args.record_comparison and not hasattr(runner, 'kind'):
+                runner.trainer.save_checkpoint(os.path.join(args.log_path, 'last.ckpt'))
     except Exception:
         logging.error(traceback.format_exc())
         return 1

@@ -8,6 +8,7 @@ from torch.nn.functional import softmax
 import torch.nn.functional as F
 
 from torch.distributions import Normal
+from scfm import draw_count, matching_loss
 from models.unet import *
 from models.nn import *
 
@@ -99,7 +100,7 @@ class GaussianMixtureComponent(nn.Module):
         temb = torch.cat((t.cos(), t.sin()), dim=-1)
         temb = temb.expand(*pi.shape[:-1], -1)
         xemb = self.embx(x)
-        pi_ordered, _ = torch.sort(pi, dim=-1, descending=True)  # [B, K]
+        pi_ordered = torch.sort(pi, dim=-1, descending=True)[0] if getattr(self, "sort_context", True) else pi
         piemb = self.embpi(pi_ordered)
         phi = self.hyper(torch.cat((temb, piemb, xemb), dim=-1))
 
@@ -298,7 +299,7 @@ class FlowMatchingLossMixture(nn.Module):
     def __init__(self, vt: nn.Module, Rt: nn.Module, rt, priorpi, priorz,
                  priory=None, k: int=None,
                  sig_min=1e-4, beta=0.1, alpha=0.1, tau=1., eps=1e-8,
-                 **kwargs):
+                 estimator="single", posterior_conditioning="logits", **kwargs):
         super().__init__()
 
         self.vt = vt
@@ -313,6 +314,14 @@ class FlowMatchingLossMixture(nn.Module):
         self.alpha = alpha
         self.tau = tau
         self.eps = eps
+        self.estimator = estimator
+        self.posterior_conditioning = posterior_conditioning
+        draw_count(estimator)
+        if posterior_conditioning not in ('logits', 'categorical'):
+            raise ValueError('posterior_conditioning must be logits or categorical')
+        if posterior_conditioning == 'categorical':
+            self.rt.sort_context = False
+            self.Rt.hard = True
 
     def forward_var(self, pi, z):
         weighted_z_sum = torch.matmul(pi.T, z)
@@ -334,27 +343,36 @@ class FlowMatchingLossMixture(nn.Module):
     def forward_entropy(self, pi):
         return -(pi * torch.log(pi)).sum(-1)
 
-    def forward(self, x: Tensor, hard=False) -> Tensor:
+    def forward(self, x: Tensor, hard=False, times=None, source=None) -> Tensor:
         B = len(x)
-        _t = torch.rand(B, device=x.device, dtype=x.dtype)
+        _t = torch.rand(B, device=x.device, dtype=x.dtype) if times is None else times
         t = _t.reshape(-1, *([1] * (x.ndim - 1)))
 
-        if self.priory is not None:
+        if source is not None:
+            x1 = source
+        elif self.priory is not None:
             x1 = self.priory.sample((B,)).to(x.device)
         else:
             x1 = torch.randn_like(x)
         xt = (1 - t) * x + (self.sig_min + (1 - self.sig_min) * t) * x1
         ut = (1 - self.sig_min) * x1 - x
 
-        logitst, ztidx = self.Rt.rsample(xt, _t)
-        pit = softmax(logitst/self.beta, dim=-1)
-        zt = self.rt.rsample(logitst, xt, _t)
-
-        vt = self.vt(_t, xt, zt)
-        fm_loss = (vt - ut).square().mean(-1)
-        loss = fm_loss.mean()
-        # reg_loss = - pit.var(0).mean() + self.forward_entropy(pit).mean() * 0.001
+        velocities = []
+        for _ in range(draw_count(self.estimator)):
+            logitst, ztidx = self.Rt.rsample(xt, _t)
+            context = ztidx if self.posterior_conditioning == 'categorical' else logitst
+            zt = self.rt.rsample(context, xt, _t)
+            velocities.append(self.vt(_t, xt, zt))
+        pit = softmax(logitst / self.beta, dim=-1)
+        if self.estimator == 'single':
+            # Keep the original operation order and regularizer scale exactly.
+            loss = (velocities[0] - ut).square().mean(-1).mean()
+            energy = loss
+        else:
+            loss = matching_loss(velocities, ut, self.estimator)
+            # Preserve the expected original scaling without letting a negative
+            # cross estimate reverse the sign of the entropy regularizer.
+            energy = sum((v - ut).square().mean(-1).mean() for v in velocities) / len(velocities)
         reg_loss = self.forward_mutual_information(pit)
-        # reg_loss = - pit.var(0).mean()
-        beta1 = loss.detach() / (torch.abs(reg_loss).detach() + 1e-8)
+        beta1 = energy.detach() / (torch.abs(reg_loss).detach() + 1e-8)
         return loss + beta1 * self.alpha * reg_loss

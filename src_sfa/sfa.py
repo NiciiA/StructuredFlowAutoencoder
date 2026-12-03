@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from torch.distributions import Normal
 from compat import odeint, odeint_adjoint
+from scfm import draw_count, matching_loss
 
 from dataloader.dataloader_pinwheel import *
 from utils import *
@@ -116,7 +117,7 @@ class CNF(nn.Module):
     
 
 class FlowMatchingLoss(nn.Module):
-    def __init__(self, vt: nn.Module, rt: nn.Module, prior, alpha=0.001, sig_min=1e-4, fixz=False):
+    def __init__(self, vt: nn.Module, rt: nn.Module, prior, alpha=0.001, sig_min=1e-4, fixz=False, estimator="single"):
         super().__init__()
 
         self.vt = vt
@@ -125,26 +126,30 @@ class FlowMatchingLoss(nn.Module):
         self.sig_min = sig_min
         self.alpha = alpha
         self.fixz = fixz
+        self.estimator = estimator
+        draw_count(estimator)
 
-    def forward(self, x: Tensor) -> Tensor:
-        if self.fixz:
+    def forward(self, x: Tensor, times=None, source=None) -> Tensor:
+        if times is not None:
+            _t = times
+        elif self.fixz:
             _t = torch.rand(len(x), device=x.device, dtype=x.dtype)
         else:
             _t = torch.rand(1, device=x.device, dtype=x.dtype)
         t = _t.reshape(-1, *([1] * (x.ndim - 1)))
-        x0 = torch.randn_like(x)
+        x0 = torch.randn_like(x) if source is None else source
         xt = (1 - t) * x + (self.sig_min + (1 - self.sig_min) * t) * x0
         ut = (1 - self.sig_min) * x0 - x
 
-        if self.fixz:
-            # same time 
-            zt = self.rt.forward(xt, _t).rsample()
-        else:
-            z0 = self.prior.sample((len(x),))
-            zt = self.rt.decode(z0, xt, _t)
-
-        fm_loss = (self.vt(_t, xt, zt) - ut).square().mean()
-        reg_loss = zt.square().mean()
+        latents, velocities = [], []
+        for _ in range(draw_count(self.estimator)):
+            if self.fixz:
+                zt = self.rt.forward(xt, _t).rsample()
+            else:
+                z0 = self.prior.sample((len(x),))
+                zt = self.rt.decode(z0, xt, _t)
+            latents.append(zt)
+            velocities.append(self.vt(_t, xt, zt))
+        fm_loss = matching_loss(velocities, ut, self.estimator)
+        reg_loss = sum(z.square().mean() for z in latents) / len(latents)
         return fm_loss + self.alpha * reg_loss
-
-
