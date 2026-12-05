@@ -6,7 +6,7 @@ import json
 import math
 from pathlib import Path
 from statistics import mean, stdev
-from experiment_audit import posterior_family, read_run_record
+from experiment_audit import posterior_family, read_run_record, historical_pinwheel_cnf
 
 
 TABLES = [
@@ -20,7 +20,7 @@ TABLES = [
      [('Generated Vendi ↑', 'generated_vendi'), ('Latent NMI ↑', 'latent_nmi'), ('Latent ARI ↑', 'latent_ari'), ('Sliced W1 ↓', 'sliced_wasserstein')]),
     ('Pendulum', lambda r: r['dataset'] == 'pendulum',
      [('Predictive pixel RMSE ↓', 'posterior_predictive_rmse'), ('Raw latent RMSE ↓', 'rmse_z_raw'), ('Frame-delta W1 ↓', 'frame_delta_wasserstein'), ('Acceleration W1 ↓', 'acceleration_wasserstein')]),
-    ('SFA estimator ablations', lambda r: r['model'] in ('sfa', 'sfa_cnf', 'mixture_sfa_joint') and r['dataset'] in ('pinwheel', 'mnist'),
+    ('SFA estimator ablations', lambda r: r['model'] in ('sfa', 'mixture_sfa_joint') and r['dataset'] in ('pinwheel', 'mnist'),
      [('Gradient variance ↓', 'gradient_variance'), ('Latent-use MSE', 'latent_use_effect_mse'), ('Shuffle MSE gap', 'shuffle_mse_gap'), ('Training seconds ↓', 'train_seconds')]),
     ('Sample quality and diversity', lambda r: r['dataset'] != 'pendulum',
      [('Generated Vendi ↑', 'generated_vendi'), ('Reference Vendi', 'reference_vendi'), ('Sliced W1 ↓', 'sliced_wasserstein')]),
@@ -91,6 +91,8 @@ def make_report(root=Path('results')):
         # New sfa_cnf paths sort after legacy sfa paths. Count a retried identity once.
         records_by_identity[identity] = record
     records = list(records_by_identity.values())
+    archived_cnf = [r for r in records if historical_pinwheel_cnf(r['dataset'], r['model'], r.get('config', {}))]
+    records = [r for r in records if not historical_pinwheel_cnf(r['dataset'], r['model'], r.get('config', {}))]
     completed = [record for record in records if record.get('status') == 'completed']
     incomplete = [record for record in records if record.get('status') != 'completed']
     current_attempts = {str(Path(r['attempt']).resolve()) for r in records if r.get('attempt')}
@@ -98,7 +100,7 @@ def make_report(root=Path('results')):
     for path in root.glob('**/attempt_*/metrics.json'):
         if str(path.parent.resolve()) not in current_attempts:
             record = read_run_record(path)
-            if record.get('status') == 'failed':
+            if record.get('status') == 'failed' and not historical_pinwheel_cnf(record['dataset'], record['model'], record.get('config', {})):
                 historical_failures.append(record)
     markdown = ['# SFA project experiment report', '',
                 'Generated exclusively from saved run records. **Smoke runs are execution checks, not reproduction evidence.**', '',
@@ -107,7 +109,7 @@ def make_report(root=Path('results')):
                 'Reconstruction, posterior predictive draws and unconditional generation are distinct. Raw training losses across model families are not ranked.', '']
     markdown += ['Cells marked reconstruction retain the native adapter behavior; SFA uses a posterior predictive draw. The predictive columns give the explicitly sampled comparison across applicable models.', '',
                  'Only matching posterior families, configurations, devices, splits and modes are aggregated. The short protocol hash in each row distinguishes changed settings.', '',
-                 'Pinwheel sfa is the paper-described Gaussian posterior; sfa_cnf is the released CNF setup. Historical pinwheel/sfa CNF records are labeled sfa_cnf in memory; their files are not changed.', '']
+                 'Pinwheel sfa uses the paper-described Gaussian posterior. Historical CNF runs are excluded from the active matrix, totals, comparison tables and plots; their files remain unchanged.', '']
     planned_latex = []
     for mode in ['full', 'smoke']:
         plan_file = root / (mode + '_plan.json')
@@ -119,6 +121,8 @@ def make_report(root=Path('results')):
                      '|---|---|---|---|---|---|---|---|']
         status_groups = {}
         for entry in plan['jobs']:
+            if historical_pinwheel_cnf(entry['job']['dataset'], entry['job']['model'], entry['config']):
+                continue
             job = dict(entry['job'])
             family = posterior_family(job['model'], entry['config'])
             if job['dataset'] == 'pinwheel' and job['model'] == 'sfa' and family == 'cnf':
@@ -230,6 +234,14 @@ def make_report(root=Path('results')):
         warning = record.get('metrics', {}).get('training_history_warning')
         if warning:
             markdown += [f"- Training warning for **{record['dataset']}/{record['model']} seed {record['seed']}**: {warning}", '']
+    if archived_cnf:
+        markdown += ['## Historical Pinwheel CNF runs — excluded from comparisons and totals', '',
+                     'Original metrics and checkpoints are retained at their existing paths. These runs are not scheduled by the runner.', '']
+        for record in archived_cnf:
+            path = Path(record['attempt']).resolve().relative_to(root).as_posix()
+            mode = 'smoke' if record.get('smoke_test') else 'full'
+            markdown.append(f"- [{mode}, {record.get('estimator') or '-'}, seed {record['seed']}]({path}/): {record['status']}")
+        markdown.append('')
     if historical_failures:
         markdown += ['### Earlier failed attempts (subsequent retries shown separately)', '']
         for record in historical_failures:
@@ -239,8 +251,11 @@ def make_report(root=Path('results')):
     invocation = root / 'last_invocation.json'
     if invocation.exists():
         metadata = json.loads(invocation.read_text())
-        markdown += [f"Latest invocation: {metadata['counts']}", '']
-        for record in metadata['jobs']:
+        active_keys = {(r['dataset'], r['model'], r.get('estimator'), r['seed'], r.get('smoke_test')) for r in records}
+        active_jobs = [r for r in metadata['jobs'] if (r['dataset'], r['model'], r.get('estimator'), r['seed'], metadata.get('smoke')) in active_keys]
+        counts = {status: sum(r['status'] == status for r in active_jobs) for status in ['completed', 'failed', 'skipped']}
+        markdown += [f"Latest invocation (active saved jobs only): {counts}", '']
+        for record in active_jobs:
             if record['status'] == 'skipped':
                 markdown.append(f"- Cached completion reused: {record['dataset']}/{record['model']}/{record.get('estimator') or '-'} seed {record['seed']}")
     markdown += ['', '## Protocol notes and deviations from the paper', '',
@@ -292,6 +307,8 @@ def make_report(root=Path('results')):
             if not plan_path.exists():
                 continue
             for entry in json.loads(plan_path.read_text())['jobs']:
+                if historical_pinwheel_cnf(entry['job']['dataset'], entry['job']['model'], entry['config']):
+                    continue
                 job = dict(entry['job'])
                 family = posterior_family(job['model'], entry['config'])
                 if job['dataset'] == 'pinwheel' and job['model'] == 'sfa' and family == 'cnf':
@@ -371,7 +388,7 @@ def model_panels(records, root):
                 if record['smoke_test'] == smoke and record['dataset'] == dataset and path.is_file():
                     groups.setdefault(group_key(record), (record, path))
             for ablation in [False, True]:
-                rows = [(key, value) for key, value in groups.items() if not ablation or value[0]['model'] in ('sfa', 'sfa_cnf')]
+                rows = [(key, value) for key, value in groups.items() if not ablation or value[0]['model'] == 'sfa']
                 if not rows or (ablation and dataset not in ('pinwheel', 'mnist')):
                     continue
                 columns = 2 if dataset != 'mnist' else 1

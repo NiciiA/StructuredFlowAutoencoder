@@ -33,8 +33,6 @@ def experiment_matrix():
         for estimator in ['single', 'mean4', 'cross']:
             config = 'pinwheel_gaussian.yml' if dataset == 'pinwheel' else 'mnist.yml'
             jobs.append(dict(dataset=dataset, model='sfa', runner=dataset, config=config, estimator=estimator))
-        if dataset == 'pinwheel':
-            jobs.append(dict(dataset=dataset, model='sfa_cnf', runner=dataset, config='pinwheel.yml', estimator='single'))
         jobs.append(dict(dataset=dataset, model='mixture_svae', runner=f'{dataset}_mixture_svae', config=f'{dataset}_mixture_svae.yml'))
         source = 'pinwheel_discrete.yml' if dataset == 'pinwheel' else 'mnist.yml'
         jobs.append(dict(dataset=dataset, model='mixture_sfa', runner=f'{dataset}_mixture', config=source, estimator='single'))

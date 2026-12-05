@@ -14,6 +14,11 @@ def posterior_family(model, config):
     return 'gaussian' if fixed is True else 'cnf' if fixed is False else 'unknown'
 
 
+def historical_pinwheel_cnf(dataset, model, config):
+    return dataset == 'pinwheel' and (model == 'sfa_cnf'
+        or (model == 'sfa' and posterior_family(model, config) == 'cnf'))
+
+
 def read_run_record(path):
     """Label historical Pinwheel CNF records in memory; never edit their files."""
     record = json.loads(Path(path).read_text())
@@ -136,6 +141,9 @@ def save_plan(root, entries, smoke, device, partial=False):
         merged = {key(entry): entry for entry in json.loads(plan_path.read_text())['jobs']}
         merged.update({key(entry): entry for entry in entries})
         entries = list(merged.values())
+    # Older saved plans may still contain the retired CNF experiment.
+    entries = [entry for entry in entries if not historical_pinwheel_cnf(
+        entry['job']['dataset'], entry['job']['model'], entry['config'])]
     (root / (name + '.json')).write_text(json.dumps(dict(mode='smoke' if smoke else 'full', device=str(device),
         training_started=False, jobs=entries), indent=2) + '\n')
     lines = ['# Resolved ' + name.replace('_', ' '), '', '**No training is started by dry-run.**', '',
