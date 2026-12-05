@@ -7,6 +7,23 @@ from pathlib import Path
 import numpy as np
 
 
+def posterior_family(model, config):
+    if model not in ('sfa', 'sfa_cnf'):
+        return None
+    fixed = config.get('flow', {}).get('fix_z')
+    return 'gaussian' if fixed is True else 'cnf' if fixed is False else 'unknown'
+
+
+def read_run_record(path):
+    """Label historical Pinwheel CNF records in memory; never edit their files."""
+    record = json.loads(Path(path).read_text())
+    record['posterior_family'] = posterior_family(record.get('model'), record.get('config', {}))
+    if (record.get('dataset') == 'pinwheel' and record.get('model') == 'sfa'
+            and record['posterior_family'] == 'cnf'):
+        record['model'] = 'sfa_cnf'
+    return record
+
+
 def file_hash(path):
     digest = hashlib.sha256()
     with Path(path).open('rb') as handle:
@@ -95,7 +112,7 @@ def training_schedule(job, config):
     training = config['training']
     stages = {'autoencoder': training['ae_epochs'], 'flow': training['flow_epochs']} if job['model'] == 'latentfm' else {job['model']: training['n_epochs']}
     smoke = config['experiment_protocol']['mode'] == 'smoke'
-    native = job['model'] in ('sfa', 'mixture_sfa', 'mixture_sfa_joint', 'lds_sfa')
+    native = job['model'] in ('sfa', 'sfa_cnf', 'mixture_sfa', 'mixture_sfa_joint', 'lds_sfa')
     return dict(epochs=stages, batch_size=training['batch_size'], max_steps=2 if smoke and native else -1,
                 limit_train_batches=2 if smoke else 1., limit_val_batches=1 if smoke else 1., early_stopping=False,
                 optimizer='AdamW', optim=config['optim'], checkpoint_selection='best validation loss, per stage',
@@ -123,8 +140,8 @@ def save_plan(root, entries, smoke, device, partial=False):
         training_started=False, jobs=entries), indent=2) + '\n')
     lines = ['# Resolved ' + name.replace('_', ' '), '', '**No training is started by dry-run.**', '',
              f'{len(entries)} seeded jobs; {sum(bool(e["data"]["blockers"]) for e in entries)} jobs have dataset blockers.', '',
-             '| Dataset | Model / estimator / conditioning | Seed | Epochs | Batch | Training samples | Dimensions | Source / dataset status |',
-             '|---|---|---|---|---|---|---|---|']
+             '| Dataset | Model / estimator / conditioning | Posterior | Seed | Epochs | Batch | Training samples | Dimensions | Source / dataset status |',
+             '|---|---|---|---|---|---|---|---|---|']
     for entry in entries:
         job, config, data = entry['job'], entry['config'], entry['data']
         schedule = entry['schedule']
@@ -132,7 +149,7 @@ def save_plan(root, entries, smoke, device, partial=False):
         if job['dataset'] == 'pendulum':
             samples = f"{config['data']['samplesize']} trajectories / {config['data']['samplesize'] * ((config['data']['Stotal'] - config['data']['S']) // config['data']['stride'] + 1)} windows"
         mode = config.get('flow', {}).get('posterior_conditioning', '-') if 'mixture_sfa' in job['model'] else '-'
-        lines.append('| ' + ' | '.join(map(str, [job['dataset'], f"{job['model']}/{job.get('estimator', '-')}/{mode}", entry['seed'],
+        lines.append('| ' + ' | '.join(map(str, [job['dataset'], f"{job['model']}/{job.get('estimator', '-')}/{mode}", posterior_family(job['model'], config) or '-', entry['seed'],
             schedule['epochs'], schedule['batch_size'], samples, data['dimensions'], schedule['source'] + '; ' + ('BLOCKED: ' + '; '.join(data['blockers']) if data['blockers'] else 'available')])) + ' |')
     lines += ['', 'Full effective architectures, optimizers, configurations and subprocess commands are in the adjacent JSON.', '',
               'Author n_iters fields do not control these Lightning loops; max_epochs is the active budget. Baseline schedules and widths are labeled adaptations.']

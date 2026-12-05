@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 from statistics import mean, stdev
+from experiment_audit import posterior_family, read_run_record
 
 
 TABLES = [
@@ -19,7 +20,7 @@ TABLES = [
      [('Generated Vendi ↑', 'generated_vendi'), ('Latent NMI ↑', 'latent_nmi'), ('Latent ARI ↑', 'latent_ari'), ('Sliced W1 ↓', 'sliced_wasserstein')]),
     ('Pendulum', lambda r: r['dataset'] == 'pendulum',
      [('Predictive pixel RMSE ↓', 'posterior_predictive_rmse'), ('Raw latent RMSE ↓', 'rmse_z_raw'), ('Frame-delta W1 ↓', 'frame_delta_wasserstein'), ('Acceleration W1 ↓', 'acceleration_wasserstein')]),
-    ('SFA estimator ablations', lambda r: r['model'] in ('sfa', 'mixture_sfa_joint') and r['dataset'] in ('pinwheel', 'mnist'),
+    ('SFA estimator ablations', lambda r: r['model'] in ('sfa', 'sfa_cnf', 'mixture_sfa_joint') and r['dataset'] in ('pinwheel', 'mnist'),
      [('Gradient variance ↓', 'gradient_variance'), ('Latent-use MSE', 'latent_use_effect_mse'), ('Shuffle MSE gap', 'shuffle_mse_gap'), ('Training seconds ↓', 'train_seconds')]),
     ('Sample quality and diversity', lambda r: r['dataset'] != 'pendulum',
      [('Generated Vendi ↑', 'generated_vendi'), ('Reference Vendi', 'reference_vendi'), ('Sliced W1 ↓', 'sliced_wasserstein')]),
@@ -51,12 +52,14 @@ def group_key(record):
     training_code = record.get('training_code_hash') or record.get('code_hash') or 'legacy-unknown-source'
     protocol = hashlib.sha256((protocol + training_code).encode()).hexdigest()[:8]
     return (record['dataset'], record['model'], record.get('estimator') or '-', record['device'],
-            record.get('smoke_test', False), record.get('evaluation', {}).get('evaluation_split', '?'), protocol)
+            record.get('smoke_test', False), record.get('evaluation', {}).get('evaluation_split', '?'), protocol,
+            posterior_family(record['model'], record.get('config', {})) or '-')
 
 
 def label(key):
-    dataset, model, estimator, device, smoke, split, protocol = key
-    return f'{dataset}/{model}' + (f' ({estimator})' if estimator != '-' else '') + f' [{device}, {split}, {protocol}]'
+    dataset, model, estimator, device, smoke, split, protocol, posterior = key
+    family = f' [{posterior} posterior]' if posterior != '-' else ''
+    return f'{dataset}/{model}' + (f' ({estimator})' if estimator != '-' else '') + family + f' [{device}, {split}, {protocol}]'
 
 
 def format_values(values, latex=False):
@@ -80,14 +83,21 @@ def make_report(root=Path('results')):
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=True)
     paths = sorted(path for path in root.rglob('metrics.json') if path.parent.name.startswith('seed_'))
-    records = [json.loads(path.read_text()) for path in paths]
+    records_by_identity = {}
+    for path in paths:
+        record = read_run_record(path)
+        identity = (record['dataset'], record['model'], record.get('estimator'), record['seed'],
+                    record['device'], record.get('smoke_test'), json.dumps(record.get('config', {}), sort_keys=True))
+        # New sfa_cnf paths sort after legacy sfa paths. Count a retried identity once.
+        records_by_identity[identity] = record
+    records = list(records_by_identity.values())
     completed = [record for record in records if record.get('status') == 'completed']
     incomplete = [record for record in records if record.get('status') != 'completed']
     current_attempts = {str(Path(r['attempt']).resolve()) for r in records if r.get('attempt')}
     historical_failures = []
     for path in root.glob('**/attempt_*/metrics.json'):
         if str(path.parent.resolve()) not in current_attempts:
-            record = json.loads(path.read_text())
+            record = read_run_record(path)
             if record.get('status') == 'failed':
                 historical_failures.append(record)
     markdown = ['# SFA project experiment report', '',
@@ -96,7 +106,8 @@ def make_report(root=Path('results')):
                 'Each one-seed cell is a measured value. With two or more completed seeds, cells show the mean ± sample standard deviation; no confidence interval is inferred.', '',
                 'Reconstruction, posterior predictive draws and unconditional generation are distinct. Raw training losses across model families are not ranked.', '']
     markdown += ['Cells marked reconstruction retain the native adapter behavior; SFA uses a posterior predictive draw. The predictive columns give the explicitly sampled comparison across applicable models.', '',
-                 'Only matching configurations, devices, splits and modes are aggregated. The short protocol hash in each row distinguishes changed settings.', '']
+                 'Only matching posterior families, configurations, devices, splits and modes are aggregated. The short protocol hash in each row distinguishes changed settings.', '',
+                 'Pinwheel sfa is the paper-described Gaussian posterior; sfa_cnf is the released CNF setup. Historical pinwheel/sfa CNF records are labeled sfa_cnf in memory; their files are not changed.', '']
     planned_latex = []
     for mode in ['full', 'smoke']:
         plan_file = root / (mode + '_plan.json')
@@ -104,11 +115,14 @@ def make_report(root=Path('results')):
             continue
         plan = json.loads(plan_file.read_text())
         markdown += ['## Requested ' + mode + ' matrix and training budgets', '',
-                     '| Dataset / model / estimator | Seed | Required epochs | Batch | Dataset counts / dimensions | Actual epochs / optimizer steps | Status / blocker |',
-                     '|---|---|---|---|---|---|---|']
+                     '| Dataset / model / estimator | Posterior | Seed | Required epochs | Batch | Dataset counts / dimensions | Actual epochs / optimizer steps | Status / blocker |',
+                     '|---|---|---|---|---|---|---|---|']
         status_groups = {}
         for entry in plan['jobs']:
-            job = entry['job']
+            job = dict(entry['job'])
+            family = posterior_family(job['model'], entry['config'])
+            if job['dataset'] == 'pinwheel' and job['model'] == 'sfa' and family == 'cnf':
+                job['model'] = 'sfa_cnf'
             matches = [r for r in records if r['dataset'] == job['dataset'] and r['model'] == job['model']
                        and r.get('estimator') == job.get('estimator') and r['seed'] == entry['seed'] and r.get('smoke_test') == (mode == 'smoke')
                        and (not entry.get('device') or entry['device'] == r.get('device'))
@@ -122,7 +136,7 @@ def make_report(root=Path('results')):
                 status += ': ' + error.splitlines()[0].replace('|', '/')
             counts = '/'.join(str(data.get(k + '_samples', '?')) for k in ['train', 'validation', 'test'])
             actual = str(metric(record, 'epochs_completed')) + ' / ' + str(metric(record, 'optimizer_steps_completed')) if record else '--'
-            markdown.append('| ' + ' | '.join(map(str, [f"{job['dataset']}/{job['model']}/{job.get('estimator', '-')}", entry['seed'],
+            markdown.append('| ' + ' | '.join(map(str, [f"{job['dataset']}/{job['model']}/{job.get('estimator', '-')}", family or '-', entry['seed'],
                 entry['schedule']['epochs'], entry['schedule']['batch_size'], counts + '; ' + str(data['dimensions']), actual, status])) + ' |')
         markdown += ['', 'Full configuration, source and subprocess details: [' + mode + '_plan.json](' + mode + '_plan.json). Counts are train/validation/test; unknown source counts are never inferred from toy fixtures.', '']
         for dataset in sorted({key[0] for key in status_groups}):
@@ -136,7 +150,9 @@ def make_report(root=Path('results')):
                 counts = {status: sum(s == status for _, s in values) for _, status in values}
                 status = ', '.join(f'{name}: {count}' for name, count in counts.items())
                 epochs = ', '.join(f'{name}: {number}' for name, number in values[0][0]['schedule']['epochs'].items())
-                planned_latex.append(' & '.join(tex_escape(value) for value in [key[1] + '/' + key[2], seeds, epochs, status]) + r' \\')
+                family = posterior_family(values[0][0]['job']['model'], values[0][0]['config'])
+                name = key[1] + '/' + key[2] + (f' ({family} posterior)' if family else '')
+                planned_latex.append(' & '.join(tex_escape(value) for value in [name, seeds, epochs, status]) + r' \\')
             planned_latex += [r'\bottomrule', r'\end{tabular}}', r'\end{table}', '']
     latex = ['% Requires \\usepackage{booktabs,graphicx}; budgets/statuses from plans; metrics from completed runs only.',
              '% One seed: measured value. Multiple seeds: mean +/- sample standard deviation.'] + planned_latex
@@ -171,13 +187,13 @@ def make_report(root=Path('results')):
             markdown.append('')
             latex += [r'\bottomrule', r'\end{tabular}}', r'\end{table}', '']
     markdown += ['## Per-seed measurements and experimental settings', '',
-                 '| Dataset | Model | Estimator | Seed | Device | Split | n eval | n gen | Parameters | Fit seconds | Actual epochs | Optimizer steps | Configuration |',
-                 '|---|---|---|---|---|---|---|---|---|---|---|---|---|']
+                 '| Dataset | Model | Posterior | Estimator | Seed | Device | Split | n eval | n gen | Parameters | Fit seconds | Actual epochs | Optimizer steps | Configuration |',
+                 '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
     for record in completed:
         attempt = Path(record['attempt']).resolve()
         relative = attempt.relative_to(root)
         evaluation = record.get('evaluation', {})
-        markdown.append('| ' + ' | '.join(str(value) for value in [record['dataset'], record['model'], record.get('estimator') or '-',
+        markdown.append('| ' + ' | '.join(str(value) for value in [record['dataset'], record['model'], record.get('posterior_family') or '-', record.get('estimator') or '-',
             record['seed'], record['device'], evaluation.get('evaluation_split'), evaluation.get('n_eval'), evaluation.get('n_gen'),
             record['parameter_count'], f"{record['train_seconds']:.4g}", metric(record, 'epochs_completed'), metric(record, 'optimizer_steps_completed'), f'[effective YAML]({relative.as_posix()}/effective.yml)']) + ' |')
     columns = [('Sliced W1', 'sliced_wasserstein'), ('Predictive RMSE', 'posterior_predictive_rmse'),
@@ -251,7 +267,7 @@ def make_report(root=Path('results')):
             markdown.append(f'- {mode} recorded fit times range from {min(times):.3g} to {max(times):.3g} seconds; model sizes range from {min(counts):,} to {max(counts):,} parameters. These are measured for the effective configurations shown above.')
     all_keys = sorted({key for record in records for key, value in record.get('metrics', {}).items() if isinstance(value, (float, int)) or value is None}
                       | {'peak_device_memory_bytes', 'mps_allocated_after_bytes', 'epochs_completed', 'optimizer_steps_completed'})
-    base_fields = ['dataset', 'model', 'estimator', 'seed', 'device', 'status', 'smoke_test', 'train_seconds', 'elapsed_seconds', 'parameter_count', 'checkpoint', 'execution_status', 'code_hash', 'identity_hash', 'record_type', 'attempt', 'stage', 'error']
+    base_fields = ['dataset', 'model', 'posterior_family', 'estimator', 'seed', 'device', 'status', 'smoke_test', 'train_seconds', 'elapsed_seconds', 'parameter_count', 'checkpoint', 'execution_status', 'code_hash', 'identity_hash', 'record_type', 'attempt', 'stage', 'error']
     fields = base_fields + all_keys
     with (root / 'summary.csv').open('w', newline='') as handle:
         writer = csv.DictWriter(handle, fieldnames=fields)
@@ -276,12 +292,15 @@ def make_report(root=Path('results')):
             if not plan_path.exists():
                 continue
             for entry in json.loads(plan_path.read_text())['jobs']:
-                job = entry['job']
+                job = dict(entry['job'])
+                family = posterior_family(job['model'], entry['config'])
+                if job['dataset'] == 'pinwheel' and job['model'] == 'sfa' and family == 'cnf':
+                    job['model'] = 'sfa_cnf'
                 if any(all(r.get(k) == job.get(k) for k in ['dataset', 'model', 'estimator']) and r['seed'] == entry['seed']
                        and r.get('smoke_test') == (mode == 'smoke') and r.get('config') == entry['config']
                        and (not entry.get('device') or entry['device'] == r.get('device')) for r in records):
                     continue
-                writer.writerow(dict(dataset=job['dataset'], model=job['model'], estimator=job.get('estimator'), seed=entry['seed'],
+                writer.writerow(dict(dataset=job['dataset'], model=job['model'], posterior_family=family, estimator=job.get('estimator'), seed=entry['seed'],
                                      device=entry.get('device', json.loads(plan_path.read_text())['device']), code_hash=entry.get('code_hash'), smoke_test=mode == 'smoke',
                                      status='blocked' if entry['data']['blockers'] else 'pending', execution_status='not_attempted', record_type='planned', error='; '.join(entry['data']['blockers'])))
         for record in historical_failures:
@@ -292,7 +311,7 @@ def make_report(root=Path('results')):
             writer.writerow(row)
     (root / 'summary.md').write_text('\n'.join(markdown) + '\n')
     (root / 'summary.tex').write_text('\n'.join(latex) + '\n')
-    aggregate_fields = ['dataset', 'model', 'estimator', 'device', 'smoke_test', 'split', 'protocol', 'metric', 'n_seeds', 'mean', 'sample_std']
+    aggregate_fields = ['dataset', 'model', 'estimator', 'device', 'smoke_test', 'split', 'protocol', 'posterior_family', 'metric', 'n_seeds', 'mean', 'sample_std']
     with (root / 'summary_aggregated.csv').open('w', newline='') as handle:
         writer = csv.DictWriter(handle, fieldnames=aggregate_fields)
         writer.writeheader()
@@ -320,13 +339,13 @@ def comparison_figures(records, root):
             groups = {}
             for record in selected:
                 if record['dataset'] == dataset and metric(record, 'sliced_wasserstein') is not None:
-                    groups.setdefault((record['model'], record.get('estimator') or '-'), []).append(record)
+                    groups.setdefault(group_key(record), []).append(record)
             for key, values in groups.items():
                 seconds = [record['train_seconds'] for record in values]
                 quality = [metric(record, 'sliced_wasserstein') for record in values]
                 ax.errorbar(mean(seconds), mean(quality), xerr=stdev(seconds) if len(seconds) > 1 else None,
                             yerr=stdev(quality) if len(quality) > 1 else None, marker='o', capsize=2,
-                            label='/'.join(key))
+                             label=label(key))
             ax.set(title=dataset, xlabel='Fit seconds', ylabel='Sliced Wasserstein ↓')
             if groups:
                 ax.legend(fontsize=6)
@@ -352,7 +371,7 @@ def model_panels(records, root):
                 if record['smoke_test'] == smoke and record['dataset'] == dataset and path.is_file():
                     groups.setdefault(group_key(record), (record, path))
             for ablation in [False, True]:
-                rows = [(key, value) for key, value in groups.items() if not ablation or value[0]['model'] == 'sfa']
+                rows = [(key, value) for key, value in groups.items() if not ablation or value[0]['model'] in ('sfa', 'sfa_cnf')]
                 if not rows or (ablation and dataset not in ('pinwheel', 'mnist')):
                     continue
                 columns = 2 if dataset != 'mnist' else 1
@@ -362,7 +381,8 @@ def model_panels(records, root):
                     ax.axis('off')
                 for ax, (key, (record, path)) in zip(axes.flat, rows):
                     ax.imshow(plt.imread(path))
-                    ax.set_title(f"{record['model']}/{record.get('estimator') or '-'} — seed {record['seed']}", fontsize=9)
+                    family = record.get('posterior_family')
+                    ax.set_title(f"{record['model']}/{record.get('estimator') or '-'}" + (f' ({family})' if family else '') + f" — seed {record['seed']}", fontsize=9)
                 title = ('Estimator' if ablation else 'Model') + ' comparison — ' + dataset
                 fig.suptitle(title + (' (smoke only)' if smoke else ' (example samples, not seed averages)'))
                 fig.tight_layout(rect=(0, 0, 1, .98))
@@ -398,7 +418,7 @@ def metric_figures(records, root):
                         ax.bar(index, mean(measured), yerr=stdev(measured) if len(measured) > 1 else None, capsize=3, alpha=.65)
                         ax.scatter([index] * len(measured), measured, s=12, c='black', zorder=3)
                     ax.set_xticks(range(len(rows)))
-                    ax.set_xticklabels([key[1] + '/' + key[2] for key, _ in rows], rotation=65, ha='right', fontsize=7)
+                    ax.set_xticklabels([key[1] + '/' + key[2] + (f' ({key[7]})' if key[7] != '-' else '') for key, _ in rows], rotation=65, ha='right', fontsize=7)
                     ax.set_title(field.replace('_', ' '), fontsize=10)
                     ax.set_ylabel('Measured value; dots = seeds')
                     if not rows:

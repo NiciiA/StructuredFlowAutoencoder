@@ -18,7 +18,7 @@ import torch
 import yaml
 
 from compat import select_device
-from experiment_audit import dataset_details, training_schedule, save_plan
+from experiment_audit import dataset_details, training_schedule, save_plan, posterior_family, read_run_record
 
 
 PAPER = 'https://proceedings.iclr.cc/paper_files/paper/2026/file/f6fbaf131fa71b036d7b8c49379f3af4-Paper-Conference.pdf'
@@ -31,7 +31,10 @@ def experiment_matrix():
         for model in ['vae', 'fm', 'latentfm']:
             jobs.append(dict(dataset=dataset, model=model, runner=f'{dataset}_{model}', config=f'{dataset}_{model}.yml'))
         for estimator in ['single', 'mean4', 'cross']:
-            jobs.append(dict(dataset=dataset, model='sfa', runner=dataset, config=f'{dataset}.yml', estimator=estimator))
+            config = 'pinwheel_gaussian.yml' if dataset == 'pinwheel' else 'mnist.yml'
+            jobs.append(dict(dataset=dataset, model='sfa', runner=dataset, config=config, estimator=estimator))
+        if dataset == 'pinwheel':
+            jobs.append(dict(dataset=dataset, model='sfa_cnf', runner=dataset, config='pinwheel.yml', estimator='single'))
         jobs.append(dict(dataset=dataset, model='mixture_svae', runner=f'{dataset}_mixture_svae', config=f'{dataset}_mixture_svae.yml'))
         source = 'pinwheel_discrete.yml' if dataset == 'pinwheel' else 'mnist.yml'
         jobs.append(dict(dataset=dataset, model='mixture_sfa', runner=f'{dataset}_mixture', config=source, estimator='single'))
@@ -185,7 +188,7 @@ def prepare_config(job, seed, args):
     config['experiment_protocol'] = {
         'paper': PAPER, 'exact_reproduction': False,
         'author_revision': AUTHOR_REVISION,
-        'budget_source': config.get('budget_source', 'Author YAML '+job['config'] if job['model'] in ('sfa', 'mixture_sfa', 'mixture_sfa_joint', 'lds_sfa') else 'Local baseline matched to the corresponding author schedule; architecture adaptations documented.'),
+        'budget_source': config.get('budget_source', 'Author YAML '+job['config'] if job['model'] in ('sfa', 'sfa_cnf', 'mixture_sfa', 'mixture_sfa_joint', 'lds_sfa') else 'Local baseline matched to the corresponding author schedule; architecture adaptations documented.'),
         'budget_unit': 'epochs; legacy n_iters is unused by these Lightning runners',
         'mode': 'smoke' if args.smoke else 'full',
         'synthetic_fixture': args.smoke and job['dataset'] in ('rnaseq', 'pendulum'),
@@ -203,6 +206,8 @@ def deviations(job, smoke):
         notes.append('Proposal split: all 60,000 official training images partitioned into 54,000 train / 6,000 validation; official 10,000 test images untouched. Author loader instead resampled 5,000/class for training and 300/class from test for validation. Fixed 1,000-image final comparison subset.')
     if job['dataset'] == 'pinwheel':
         notes.append('Final synthetic test draws are independent; empirical W1 uses original repository coordinate units.')
+        if job['model'] == 'sfa':
+            notes.append('Pinwheel uses the direct Gaussian posterior described in Appendix B.1; the released CNF configuration is retained separately as sfa_cnf.')
     if job['model'] == 'mixture_svae':
         notes.append('Fixed pi=Dirichlet prior mean; fixed component Gaussian constants are explicit config choices, not specified by the appendix. Hard straight-through Gumbel reconstruction gradients.')
     if job['model'] == 'mixture_sfa_joint':
@@ -261,7 +266,9 @@ def training_curves(log_dir, destination):
 
 
 def run_directory(job, seed, args):
-    directory = args.output / ('smoke' if args.smoke else 'full') / job['dataset'] / job['model']
+    # Historical pinwheel/sfa directories contain CNF runs and remain untouched.
+    name = 'sfa_gaussian' if job['dataset'] == 'pinwheel' and job['model'] == 'sfa' else job['model']
+    directory = args.output / ('smoke' if args.smoke else 'full') / job['dataset'] / name
     if 'estimator' in job:
         directory /= job['estimator']
     return directory / f'seed_{seed}'
@@ -314,6 +321,7 @@ def resolved_plan(jobs, args, device):
                 schedule = dict(epochs={}, batch_size=config['training']['batch_size'], source='Configuration blocked: '+str(error))
             attempt = next_attempt(run_directory(job, seed, args))
             entries.append(dict(job=job, seed=seed, device=str(device), code_hash=code_hash, config=config, data=facts, schedule=schedule,
+                                posterior_family=posterior_family(job['model'], config),
                                 output_directory=str(run_directory(job, seed, args)),
                                 train_command=train_command(job, seed, device, attempt, args.smoke),
                                 evaluation_command=evaluation_command(job, seed, device, attempt, config, '<checkpoint selected by validation during training>', args.smoke) if not facts['blockers'] else None))
@@ -333,7 +341,10 @@ def run_job(job, seed, args, device, code_hash):
     directory = run_directory(job, seed, args)
     directory.mkdir(parents=True, exist_ok=True)
     record_file = directory / 'metrics.json'
-    previous = json.loads(record_file.read_text()) if record_file.exists() else {}
+    previous_file = record_file
+    if not previous_file.exists() and job['dataset'] == 'pinwheel' and job['model'] == 'sfa_cnf':
+        previous_file = args.output / ('smoke' if args.smoke else 'full') / 'pinwheel/sfa' / job['estimator'] / f'seed_{seed}/metrics.json'
+    previous = read_run_record(previous_file) if previous_file.exists() else {}
     compatible = previous.get('identity_hash') == identity_hash or (previous.get('config') == config and previous.get('device') == str(device)
                   and previous.get('smoke_test') == args.smoke and previous.get('seed') == seed
                   and previous.get('dataset') == job['dataset'] and previous.get('model') == job['model']
@@ -354,6 +365,7 @@ def run_job(job, seed, args, device, code_hash):
                   exact_reproduction=False, deviations=config.get('experiment_protocol', {}).get('deviations', []))
     record['dataset_audit'] = audit
     record['code_hash'] = code_hash
+    record['posterior_family'] = posterior_family(job['model'], config)
     record['posterior_conditioning'] = config.get('flow', {}).get('posterior_conditioning')
     baseline = 'svae' in job['model'] or job['model'] in ('vae', 'fm', 'latentfm')
     summary_name = 'summary.json' if baseline else 'comparison_summary.json'

@@ -92,7 +92,9 @@ class LightningModule(DeviceLightningModule):
 		val_loss = self.flow_matching_loss(X.to(self.dtype))
 
 		# Store the last batch for plotting
-		if batch_idx == self.trainer.num_val_batches[0] - 1:
+		if (getattr(self.config.training, 'snapshot_sampling', True)
+				and self.current_epoch % self.config.training.snapshot_freq == 0
+				and batch_idx == self.trainer.num_val_batches[0] - 1):
 			self.last_validation_batch = {"X": X.to(self.dtype), "y": y}
 
 		self.log('val_loss', val_loss, on_step=True, on_epoch=True, sync_dist=True, prog_bar=True, logger=True)
@@ -106,27 +108,24 @@ class LightningModule(DeviceLightningModule):
 	    
 
 	def on_validation_epoch_end(self):
-		if not getattr(self.config.training, 'snapshot_sampling', True):
+		if (not getattr(self.config.training, 'snapshot_sampling', True)
+				or self.current_epoch % self.config.training.snapshot_freq != 0
+				or self.trainer.sanity_checking):
 			self.last_validation_batch = None
 			return
-		# print(self.last_validation_batch)
 		if self.last_validation_batch is not None:
-			X = self.last_validation_batch["X"]
-			y = self.last_validation_batch["y"]
-
-			if self.current_epoch % self.config.training.snapshot_freq == 0:
+			# CNF log densities need local autograd even during validation inference.
+			with torch.inference_mode(False), torch.no_grad():
+				X = self.last_validation_batch["X"].clone()
+				y = self.last_validation_batch["y"]
 				if self.config.data.dataset == "MNIST":
 					self.generate_img(X, y, latent=True)
 				else:
-					# self.generate()
 					self.plot_latent(X, y)
-
-			log_post_z = self.sample_and_log(X.to(self.dtype), y)
-			self.log('tra_log_post_z', log_post_z, on_step=False, on_epoch=True, sync_dist=True, logger=True)
-		# Clear the stored batch for next epoch
+				log_post_z = self.sample_and_log(X, y)
+				self.log('tra_log_post_z', log_post_z, on_step=False, on_epoch=True, sync_dist=True, logger=True)
 		self.last_validation_batch = None
-		
-		
+
 	def configure_optimizers(self):
 		optimizer = torch.optim.AdamW(
 			itertools.chain(
@@ -350,7 +349,8 @@ class LightningModule(DeviceLightningModule):
 		if z1.shape[1] == 1:
 			fig = plt.figure(figsize=(8, 6))
 			ax = fig.add_subplot(111)
-			scatter = ax.scatter(x[:,0], x[:,1], c=z0_np, cmap=plt.colormaps['hsv'], s=10)
+			x_np = x.detach().cpu().numpy()
+			scatter = ax.scatter(x_np[:,0], x_np[:,1], c=z0_np, cmap=plt.colormaps['hsv'], s=10)
 			cbar = plt.colorbar(scatter, ax=ax, pad=0.1, orientation='vertical', shrink=0.5)
 			# ax.set_title("Generated latent z given x")
 
@@ -564,8 +564,8 @@ class PinWheelRunner():
 		    save_top_k=5,  # Only save the best model based on val_loss
 		    mode='min'  # Minimize the validation loss
 		)
-		plot_llk_callback = PlotLogLikelihoodCallback(save_path=self.args.log_sample_path, log_keys=("tra_log_lik", "tra_log_post_z"))
-		plot_loss_callback = PlotLossCallback(save_path=os.path.join(self.args.log_sample_path, f'loss.png'), update_interval=1)
+		plot_llk_callback = PlotLogLikelihoodCallback(save_path=self.args.log_sample_path, log_keys=("tra_log_lik", "tra_log_post_z"), update_interval=self.config.training.snapshot_freq)
+		plot_loss_callback = PlotLossCallback(save_path=os.path.join(self.args.log_sample_path, f'loss.png'), update_interval=self.config.training.snapshot_freq)
 		# Initialize the Trainer
 
 		prepare_models(self)
@@ -666,8 +666,8 @@ class MNISTRunner():
 
 		prepare_models(self)
 
-		plot_loss_callback = PlotLossCallback(save_path=os.path.join(self.args.log_sample_path, f'loss.png'), update_interval=1)
-		plot_llk_callback = PlotLogLikelihoodCallback(save_path=self.args.log_sample_path, log_keys=("tra_log_lik", "tra_log_post_z"))
+		plot_loss_callback = PlotLossCallback(save_path=os.path.join(self.args.log_sample_path, f'loss.png'), update_interval=self.config.training.snapshot_freq)
+		plot_llk_callback = PlotLogLikelihoodCallback(save_path=self.args.log_sample_path, log_keys=("tra_log_lik", "tra_log_post_z"), update_interval=self.config.training.snapshot_freq)
 
 		self.trainer = pl.Trainer(
 			max_epochs=self.config.training.n_epochs, 
@@ -775,8 +775,8 @@ class HVGRunner():
 
 		prepare_models(self)
 
-		plot_loss_callback = PlotLossCallback(save_path=os.path.join(self.args.log_sample_path, f'loss.png'), update_interval=1)
-		plot_llk_callback = PlotLogLikelihoodCallback(save_path=self.args.log_sample_path, log_keys=("tra_log_lik", "tra_log_post_z"))
+		plot_loss_callback = PlotLossCallback(save_path=os.path.join(self.args.log_sample_path, f'loss.png'), update_interval=self.config.training.snapshot_freq)
+		plot_llk_callback = PlotLogLikelihoodCallback(save_path=self.args.log_sample_path, log_keys=("tra_log_lik", "tra_log_post_z"), update_interval=self.config.training.snapshot_freq)
 
 		self.trainer = pl.Trainer(
 			max_epochs=self.config.training.n_epochs, 

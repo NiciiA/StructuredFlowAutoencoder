@@ -1,0 +1,31 @@
+{
+  "sha": "05e89071f6bae502eedfd3464fad4e8f75f506c1",
+  "url": "https://github.com/edenx/StructuredFlowAutoencoder/commit/05e89071f6bae502eedfd3464fad4e8f75f506c1",
+  "checked_files": {
+    "pinwheel.yml": {
+      "source_sha256": "3b4f4d9c2226025534e8676ed91c9676700f395934c5fea0d5ffac854ff687e4",
+      "local_yaml_matches": true,
+      "url": "https://github.com/edenx/StructuredFlowAutoencoder/blob/05e89071f6bae502eedfd3464fad4e8f75f506c1/configs/pinwheel.yml"
+    },
+    "pinwheel_discrete.yml": {
+      "source_sha256": "2a24f467bc9a6f1b4e0e0fe3b1b796a380c45cfbf275705a1a7f9e3b955159d0",
+      "local_yaml_matches": true,
+      "url": "https://github.com/edenx/StructuredFlowAutoencoder/blob/05e89071f6bae502eedfd3464fad4e8f75f506c1/configs/pinwheel_discrete.yml"
+    },
+    "mnist.yml": {
+      "source_sha256": "3bd7be657e5a1ef96df84a431fcb712fc10e1da295489827eac39342d3539f6b",
+      "local_yaml_matches": true,
+      "url": "https://github.com/edenx/StructuredFlowAutoencoder/blob/05e89071f6bae502eedfd3464fad4e8f75f506c1/configs/mnist.yml"
+    },
+    "hvg.yml": {
+      "source_sha256": "7eac685511f49a9342e0c7143343d0f384b3dab040757ba549877e7c02aa562c",
+      "local_yaml_matches": true,
+      "url": "https://github.com/edenx/StructuredFlowAutoencoder/blob/05e89071f6bae502eedfd3464fad4e8f75f506c1/configs/hvg.yml"
+    },
+    "pendulum.yml": {
+      "source_sha256": "b3e8999325b4d07980acedad078e34485426a3712a17969eaf7e86b08123dc10",
+      "local_yaml_matches": true,
+      "url": "https://github.com/edenx/StructuredFlowAutoencoder/blob/05e89071f6bae502eedfd3464fad4e8f75f506c1/configs/pendulum.yml"
+    }
+  }
+}

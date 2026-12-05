@@ -5,12 +5,13 @@ from pytorch_lightning.callbacks import Callback
 
 
 class PlotLogLikelihoodCallback(Callback):
-    def __init__(self, save_path="loss_plot.png", log_keys=("log_likelihood_x", "log_likelihood_z")):
+    def __init__(self, save_path="loss_plot.png", log_keys=("log_likelihood_x", "log_likelihood_z"), update_interval=1):
         super().__init__()
         self.save_path = os.path.join(save_path, f'llk.png')
         self.log_keys = log_keys
         self.log_likelihoods_x = []
         self.log_likelihoods_z = []
+        self.update_interval = update_interval
 
     def on_train_epoch_end(self, trainer, pl_module):
         if self.log_keys[0] in trainer.callback_metrics:
@@ -21,6 +22,16 @@ class PlotLogLikelihoodCallback(Callback):
             log_likelihood_z = trainer.callback_metrics[self.log_keys[1]].item()
             self.log_likelihoods_z.append(log_likelihood_z)
 
+        if not (self.log_likelihoods_x or self.log_likelihoods_z):
+            return
+        if trainer.current_epoch % self.update_interval == 0:
+            self.plot_and_save()
+
+    def on_train_end(self, trainer, pl_module):
+        if self.log_likelihoods_x or self.log_likelihoods_z:
+            self.plot_and_save()
+
+    def plot_and_save(self):
         plt.figure(figsize=(12, 6))
 
         plt.subplot(1, 2, 1)
@@ -70,6 +81,10 @@ class PlotLossCallback(Callback):
             self.epochs.append(epoch_num)
 
         if epoch_num % self.update_interval == 0:
+            self.plot_and_save()
+
+    def on_train_end(self, trainer, pl_module):
+        if self.epochs:
             self.plot_and_save()
 
     def plot_and_save(self):

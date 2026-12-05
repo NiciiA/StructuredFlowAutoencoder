@@ -84,7 +84,9 @@ class CNF(nn.Module):
     def decode(self, z: Tensor, x: Tensor, t=None) -> Tensor:
         if t is None:
             t = 0.
-        t_span = torch.tensor([1.0, float(t)], device=x.device, dtype=z.dtype)
+        # Keep sampled GPU times on device; float(t) synchronizes with the CPU.
+        end = torch.as_tensor(t, device=x.device, dtype=z.dtype).detach().reshape(())
+        t_span = torch.stack((torch.ones_like(end), end))
         return odeint_adjoint(
             partial(self, x=x), z, t_span,
             adjoint_params=tuple(self.parameters()),
@@ -107,7 +109,8 @@ class CNF(nn.Module):
             return dz, trace * 1e-2
 
         ladj = torch.zeros_like(z[..., 0])
-        t_span = torch.tensor([float(t), 1.0], device=x.device, dtype=z.dtype)
+        start = torch.as_tensor(t, device=x.device, dtype=z.dtype).detach().reshape(())
+        t_span = torch.stack((start, torch.ones_like(start)))
         zt, ladj = odeint(
             augmented, (z, ladj), t_span,
             atol=1e-8, rtol=1e-8,

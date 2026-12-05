@@ -183,7 +183,7 @@ optional evaluation/RNA requirements. The shell entry point uses the active
 same environment.
 
 ```bash
-# Test the whole pipeline quickly (31 tiny jobs, sequentially)
+# Test the whole pipeline quickly (32 tiny jobs, sequentially)
 bash scripts/run_all.sh --smoke
 
 # Inspect every resolved full budget and data blocker without training
@@ -211,19 +211,38 @@ python scripts/make_report.py
 | Dataset | Models and estimators | Default seeds |
 |---|---|---|
 | Pinwheel, MNIST | VAE, FM, LatentFM, continuous SFA (`single`, `mean4`, `cross`), Mixture-SVAE, legacy Mixture-SFA (`single`), joint Mixture-SFA (`single`, `mean4`, `cross`) | 123, 124, 125 |
+| Pinwheel only | Released-posterior SFA (`sfa_cnf`, `single`) | 123, 124, 125 |
 | RNA-seq | VAE, FM, LatentFM, SFA (`single`) | 123 |
 | Pendulum | trajectory VAE, trajectory FM, trajectory LatentFM, GLD-SVAE, LDS-SFA (`single`) | 123 |
 
-Full mode runs **75 training/evaluation jobs**, without reducing the configured
+Full mode runs **78 training/evaluation jobs**, without reducing the configured
 optimizer epochs. LatentFM trains its autoencoder, reloads the best validation
 checkpoint, freezes it, then fits the latent flow. Unified runs defer legacy
 in-training sample/likelihood hooks to explicit checkpoint evaluation; training
 and validation objectives and optimizer budgets are retained. The corrected
 scheduler cadence is documented below. Standalone runners keep their defaults.
 
+Pinwheel's main `sfa` experiments use `configs/pinwheel_gaussian.yml` and the
+existing `GaussianPrior` implementation for `single`, `mean4` and `cross`.
+Appendix B.1 describes this Gaussian posterior, while the released `pinwheel.yml`
+selects a CNF with `flow.fix_z: false`. We retain that file unchanged and run it
+separately as `sfa_cnf` with the original `single` estimator and all three seeds.
+Both keep 50,000 training points, batch size 256 and 1,000 epochs. All other
+Pinwheel model/data/optimizer settings are copied unchanged into the Gaussian YAML.
+
+New Gaussian outputs use `results/{full,smoke}/pinwheel/sfa_gaussian/`; new CNF
+attempts use `pinwheel/sfa_cnf/`. Historical CNF files under `pinwheel/sfa/` are
+never moved or overwritten: compatible completed runs are reused there, and
+evaluation-only retries can use their checkpoints. Reports infer their CNF label
+from the saved configuration, identify each posterior family explicitly and
+aggregate Gaussian and CNF results separately. Previous CNF `mean4`/`cross`
+artifacts remain reportable; they are not added to the new default training matrix.
+Standalone Gaussian training uses
+`python src_sfa/main.py --config pinwheel_gaussian.yml --runner pinwheel --ni`.
+
 | Dataset | Model(s), including all listed estimator variants | Active epochs | Batch | Training examples | Budget source |
 |---|---|---|---|---|---|
-| Pinwheel | Continuous SFA, K=1/K=4/cross | 1,000 | 256 | 50,000 (5 × 10,000) | Author `pinwheel.yml` |
+| Pinwheel | Gaussian SFA, K=1/K=4/cross; CNF SFA, K=1 | 1,000 | 256 | 50,000 (5 × 10,000) | Author `pinwheel.yml` budget; Gaussian posterior per Appendix B.1 |
 | Pinwheel | Legacy and joint Mixture-SFA, all variants | 500 | 256 | 50,000 | Author `pinwheel_discrete.yml` |
 | Pinwheel | VAE, FM, Mixture-SVAE | 500 | 256 | 50,000 | Local baseline budget matched to author mixture experiment |
 | Pinwheel | LatentFM | 100 AE + 400 flow | 256 | 50,000 | Local two-stage allocation of the 500-epoch budget |
@@ -265,7 +284,7 @@ retains adaptive `dopri5`, `atol=rtol=1e-8`; baseline FM uses its configured
 input context (the YAML `hidden_dim=512` is unused), and native SCFM uses its
 released setup's default `sig_min=1e-4` (YAML `flow.sig_min` is unused).
 
-Dry-run saves `results/full_plan.md` and `full_plan.json` with all 75 effective
+Dry-run saves `results/full_plan.md` and `full_plan.json` with all 78 effective
 configurations, seed lists, sample counts, dimensions, optimizers, schedules,
 training commands, evaluation commands and data blockers. The checkpoint name in
 evaluation commands is selected by validation during training, not guessed in

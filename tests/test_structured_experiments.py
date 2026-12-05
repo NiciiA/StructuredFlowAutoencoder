@@ -171,8 +171,10 @@ class WorkflowTests(unittest.TestCase):
 
     def test_complete_matrix(self):
         jobs = experiment_matrix()
-        self.assertEqual(len(jobs), 31)
-        self.assertEqual(sum(3 if j['dataset'] in ('pinwheel', 'mnist') else 1 for j in jobs), 75)
+        self.assertEqual(len(jobs), 32)
+        self.assertEqual(sum(3 if j['dataset'] in ('pinwheel', 'mnist') else 1 for j in jobs), 78)
+        self.assertEqual({j['config'] for j in jobs if j['dataset'] == 'pinwheel' and j['model'] == 'sfa'}, {'pinwheel_gaussian.yml'})
+        self.assertEqual([(j['config'], j['estimator']) for j in jobs if j['model'] == 'sfa_cnf'], [('pinwheel.yml', 'single')])
         for dataset in ['pinwheel', 'mnist']:
             for model in ['sfa', 'mixture_sfa_joint']:
                 self.assertEqual({j['estimator'] for j in jobs if j['dataset'] == dataset and j['model'] == model},
@@ -265,12 +267,12 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(experiment_main(['--all', '--dry-run', '--device', 'cpu', '--output', directory]), 0)
             command.assert_not_called()
             plan = json.loads((Path(directory) / 'full_plan.json').read_text())
-            self.assertEqual(len(plan['jobs']), 75)
+            self.assertEqual(len(plan['jobs']), 78)
             self.assertFalse((Path(directory) / 'full').exists())
             self.assertTrue(all(entry['schedule']['max_steps'] == -1 for entry in plan['jobs']))
             self.assertTrue(all(entry['schedule']['limit_train_batches'] == 1. for entry in plan['jobs']))
             self.assertEqual(experiment_main(['--dataset', 'mnist', '--models', 'sfa', '--dry-run', '--device', 'cpu', '--output', directory]), 0)
-            self.assertEqual(len(json.loads((Path(directory) / 'full_plan.json').read_text())['jobs']), 75)
+            self.assertEqual(len(json.loads((Path(directory) / 'full_plan.json').read_text())['jobs']), 78)
             mnist = [entry for entry in plan['jobs'] if entry['job']['dataset'] == 'mnist']
             self.assertEqual({entry['config']['evaluation']['seed'] for entry in mnist}, {123})
             for entry in mnist:
