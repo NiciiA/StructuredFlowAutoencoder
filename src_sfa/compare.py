@@ -1,6 +1,7 @@
 """Evaluate baseline and SFA checkpoints on exactly the same held-out examples."""
 import argparse
 import csv
+import copy
 import json
 from pathlib import Path
 import sys
@@ -35,7 +36,8 @@ class SFAEvaluation:
             # Older MPS cannot embed nonzero-offset row views of the time grid.
             indices = [step.clone() for step in indices]
         observations = sequence if self.config.flow.cnn else sequence.flatten(2)
-        return self.module.rt.decode_sequence(prior, observations, indices=indices, deterministic=deterministic)
+        return self.module.rt.decode_sequence(prior, observations, indices=indices, deterministic=deterministic,
+                                              sample_history=getattr(self.config.flow, 'sample_history', False))
 
     def latent_trajectory(self, x, sample=True):
         if self.config.data.dataset != 'PENDULUM':
@@ -73,6 +75,8 @@ class SFAEvaluation:
             context = choice if getattr(self.config.flow, 'posterior_conditioning', 'logits') == 'categorical' else logits
             return self.module.rt.sample(context, flat)
         if self.config.flow.fix_z:
+            if getattr(self.config.flow, 'posterior_deterministic', False):
+                return self.module.rt(flat).mean
             return self.module.rt.sample(flat)
         return self.module.rt.decode(self.module.priorz.sample((len(x),)), flat)
 
@@ -135,14 +139,15 @@ def load_sfa(checkpoint, config, runner_name):
 
 
 def compare(checkpoints, output, seed=123, max_samples=512, n_gen=512, projections=128,
-            sfa_checkpoint=None, sfa_config=None, sfa_runner=None, sfa_training_seconds=None, split=None, figures_dir=None, diagnostics=False, gradient_repeats=8):
+            sfa_checkpoint=None, sfa_config=None, sfa_runner=None, sfa_training_seconds=None, split=None, figures_dir=None, diagnostics=False, gradient_repeats=8,
+            paper_evaluation=False, paper_smoke=False):
     if not checkpoints and not sfa_checkpoint:
         raise ValueError('Provide at least one baseline or SFA checkpoint')
     device = select_device()
     modules = []
     for checkpoint in checkpoints:
         module = BaselineLightningModule.load_from_checkpoint(checkpoint, map_location='cpu')
-        if module.kind == 'latentfm' and module.stage != 'flow':
+        if module.kind in ('latentfm', 'latentfm_vae') and module.stage != 'flow':
             raise ValueError('LatentFM comparison needs the final flow-stage checkpoint')
         module.to(device=device, dtype=floating_dtype(device, next(module.parameters()).dtype)).eval()
         report = Path(checkpoint).parent / 'summary.json'
@@ -190,8 +195,27 @@ def compare(checkpoints, output, seed=123, max_samples=512, n_gen=512, projectio
                 getattr(data, 'stride', None))
     if any(signature(module.config) != signature(config) for _, module, _, _ in modules):
         raise ValueError('Compare checkpoints for the same dataset, dimensions, classes and transform')
-    batch = evaluation_data(config, seed, max_samples, return_indices=True)
+    data_config = config
+    if paper_evaluation and config.data.dataset == 'PinWheel':
+        data_config = copy.deepcopy(config)
+        data_config.data.test_samplesize = (max_samples + config.data.n_classes - 1) // config.data.n_classes
+    batch = evaluation_data(data_config, seed, max_samples, return_indices=True)
     x, y = batch[:2]
+    if paper_evaluation:
+        from paper_evaluation import evaluate_paper
+        rows = []
+        for name, module, checkpoint, summary in modules:
+            destination = Path(figures_dir or Path(output).parent / 'figures')
+            if len(modules) > 1:
+                destination /= name
+            row = evaluate_paper(module, x, y, destination, seed, paper_smoke,
+                                 batch[2] if len(batch) == 3 else None, gradient_repeats)
+            row.update(model=name, checkpoint=str(Path(checkpoint).resolve()))
+            rows.append(row)
+        Path(output).parent.mkdir(parents=True, exist_ok=True)
+        Path(output).with_suffix('.json').write_text(json.dumps(rows, indent=2, allow_nan=False) + '\n')
+        print('Paper-oriented checkpoint evaluation saved:', Path(output).with_suffix('.json'))
+        return rows
     for _, module, _, _ in modules:
         if config.data.dataset in ('RNA', 'PENDULUM'):
             module.config.evaluation = config.evaluation
@@ -230,7 +254,7 @@ def compare(checkpoints, output, seed=123, max_samples=512, n_gen=512, projectio
                    timing_scope=summary.get('timing_scope'),
                    training_device=summary.get('device'),
                    configured_training_epochs=(module.config.training.ae_epochs + module.config.training.flow_epochs
-                                               if name == 'latentfm' else module.config.training.n_epochs),
+                                               if name in ('latentfm', 'latentfm_vae') else module.config.training.n_epochs),
                    training_samples_per_class=(module.config.data.samplesize if config.data.dataset in ('PinWheel', 'MNIST') else None),
                    validation_samples_per_class=(module.config.data.test_samplesize if config.data.dataset in ('PinWheel', 'MNIST') else None),
                    split_manifest=json.dumps(config_dict(getattr(module.config.data, 'split_manifest', {})), sort_keys=True),
@@ -254,11 +278,13 @@ def main():
     parser.add_argument('--checkpoints', nargs='*', default=[])
     parser.add_argument('--sfa-checkpoint')
     parser.add_argument('--sfa-config', help='Original YAML used for the SFA checkpoint')
-    parser.add_argument('--sfa-runner', choices=['pinwheel', 'mnist', 'pinwheel_mixture', 'mnist_mixture', 'hvg', 'pendulum'])
+    parser.add_argument('--sfa-runner', choices=['pinwheel', 'mnist', 'mnist_sfa_deterministic', 'pinwheel_mixture', 'mnist_mixture', 'hvg', 'pendulum'])
     parser.add_argument('--sfa-training-seconds', type=float, help='Optional measured time for an older SFA run')
     parser.add_argument('--figures-dir')
     parser.add_argument('--diagnostics', action='store_true')
     parser.add_argument('--gradient-repeats', type=int, default=8)
+    parser.add_argument('--paper-evaluation', action='store_true', help='Write the separate versioned paper protocol')
+    parser.add_argument('--paper-smoke', action='store_true', help='Label small execution-only paper measurements; skip OOD download')
     parser.add_argument('--split', choices=['validation', 'test'], help='Explicit RNA/Pendulum held-out split')
     parser.add_argument('--seed', type=int, default=123)
     parser.add_argument('--max-samples', type=int, default=512)

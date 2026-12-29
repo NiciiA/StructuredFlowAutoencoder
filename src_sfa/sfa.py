@@ -120,7 +120,7 @@ class CNF(nn.Module):
     
 
 class FlowMatchingLoss(nn.Module):
-    def __init__(self, vt: nn.Module, rt: nn.Module, prior, alpha=0.001, sig_min=1e-4, fixz=False, estimator="single"):
+    def __init__(self, vt: nn.Module, rt: nn.Module, prior, alpha=0.001, sig_min=1e-4, fixz=False, estimator="single", deterministic=False):
         super().__init__()
 
         self.vt = vt
@@ -130,6 +130,7 @@ class FlowMatchingLoss(nn.Module):
         self.alpha = alpha
         self.fixz = fixz
         self.estimator = estimator
+        self.deterministic = deterministic
         draw_count(estimator)
 
     def forward(self, x: Tensor, times=None, source=None) -> Tensor:
@@ -147,7 +148,8 @@ class FlowMatchingLoss(nn.Module):
         latents, velocities = [], []
         for _ in range(draw_count(self.estimator)):
             if self.fixz:
-                zt = self.rt.forward(xt, _t).rsample()
+                dist = self.rt.forward(xt, _t)
+                zt = dist.mean if self.deterministic else dist.rsample()
             else:
                 z0 = self.prior.sample((len(x),))
                 zt = self.rt.decode(z0, xt, _t)

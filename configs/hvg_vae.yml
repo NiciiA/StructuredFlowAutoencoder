@@ -9,7 +9,7 @@ data:
   root: data
   size: 5000
   channel: 1
-  n_classes: 7
+  n_classes: 8
   num_workers: 0
   logit_transform: false
   label_key: cell_type

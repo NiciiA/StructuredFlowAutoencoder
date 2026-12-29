@@ -68,7 +68,8 @@ class LightningModule(DeviceLightningModule):
 			self.vt, self.rt, self.priorz,
 			fixz=self.config.flow.fix_z,
 			alpha=getattr(self.config.training, 'alpha', 0.001),
-			estimator=getattr(self.config, 'scfm_estimator', 'single'))
+			estimator=getattr(self.config, 'scfm_estimator', 'single'),
+			deterministic=getattr(self.config.flow, 'posterior_deterministic', False))
 
 	def training_step(self, batch, batch_idx):
 		# print("train")

@@ -13,7 +13,7 @@ test:
   batch_size: 128
 
 data:
-  n_classes: 7
+  n_classes: 8
   channel: 1
   dataset: "PinWheel"
   samplesize: 10_000

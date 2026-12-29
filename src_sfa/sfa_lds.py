@@ -15,6 +15,7 @@ from torch.distributions import MultivariateNormal, Normal, Independent
 from models.unet import *
 from models.nn import *
 from utils import *
+from scfm import draw_count, matching_loss
 
 from dataloader.dataloader_lds import *
 
@@ -288,7 +289,9 @@ class fullGauss(nn.Module):
         dist = self(t, zcemb, xcemb, s)
         return dist.mean if deterministic else (dist.mean, dist.rsample())
 
-    def decode_sequence(self, zS, xS, t=None, indices=None, deterministic=False):
+    def decode_sequence(self, zS, xS, t=None, indices=None, deterministic=False, sample_history=False):
+        if sample_history:
+            return self.decode_sampled_history(xS, t, indices, deterministic)
         S, B = xS.shape[0], xS.shape[1]
         if t is None:
             t = torch.zeros((), device=xS.device, dtype=xS.dtype)
@@ -321,6 +324,26 @@ class fullGauss(nn.Module):
                 z0S[s] = out
 
         return z0S
+
+    def decode_sampled_history(self, xS, t=None, indices=None, deterministic=False):
+        """Autoregressive draws; the legacy mean-history path above is unchanged."""
+        S, B = xS.shape[:2]
+        if t is None:
+            t = xS.new_zeros(())
+        if indices is None:
+            indices = torch.arange(S, device=xS.device, dtype=xS.dtype) / max(S, 1)
+        self._encode_x_window(xS, indices)
+        hidden = xS.new_zeros((self.num_layers, B, self.num_hidden_z))
+        samples = []
+        for s in range(S):
+            if s:
+                hidden = self.rnnz.recurse(samples[-1], hidden, indices[s])
+            # Keep each trajectory's recurrent layers together. A direct view
+            # of (layers, batch, features) would mix different observations.
+            context = hidden.transpose(0, 1).reshape(B, -1)
+            dist = self(t, context, None, indices[s])
+            samples.append(dist.mean if deterministic else dist.rsample())
+        return torch.stack(samples)
 
     def log_prob(self, z, zcemb, xcemb, s, t, prior=None):
         if t is None:
@@ -356,7 +379,8 @@ class FlowMatchingLossSeq(nn.Module):
         flowcnn: If True, rt receives unflattened x. If False, rt gets flattened x.
     """
     def __init__(self, vt: nn.Module, rt: nn.Module, prior,
-                 alpha=0.01, sig_min=1e-4, const=False, flowcnn=False, upperbound=False):
+                 alpha=0.01, sig_min=1e-4, const=False, flowcnn=False, upperbound=False,
+                 estimator='single', sample_history=False):
         super().__init__()
 
         self.vt = vt
@@ -367,19 +391,23 @@ class FlowMatchingLossSeq(nn.Module):
         self.const = const
         self.flowcnn = flowcnn
         self.upperbound = upperbound
+        self.estimator, self.sample_history = estimator, sample_history
+        draw_count(estimator)
 
     def forward_entropy(self, zS, xS, t):
         return - self.rt.log_prob_sequence(zS, xS, t, self.prior).mean()
 
-    def forward(self, x: Tensor, indices=None) -> Tensor:
+    def forward(self, x: Tensor, indices=None, times=None, source=None) -> Tensor:
+        if self.sample_history or self.estimator != 'single':
+            return self.estimate_trajectories(x, indices, times, source)
         S, nbatch = x.shape[0], x.shape[1]
         if indices is None:
             indices = torch.arange(S, device=x.device, dtype=x.dtype) / S
 
-        _t = torch.rand(1, device=x.device, dtype=x.dtype)
+        _t = torch.rand(1, device=x.device, dtype=x.dtype) if times is None else times.reshape(1)
         t = torch.ones_like(x[..., 0, None]) * _t
 
-        x1 = torch.randn_like(x).to(device=x.device)
+        x1 = torch.randn_like(x).to(device=x.device) if source is None else source
         xt = (1 - t) * x + (self.sig_min + (1 - self.sig_min) * t) * x1
         ut = (1 - self.sig_min) * x1 - x
 
@@ -423,5 +451,34 @@ class FlowMatchingLossSeq(nn.Module):
         reg_loss2 = reg_sq.mean() / S if S > 2 else x.new_zeros(1)
         beta2 = loss.detach() / (torch.abs(reg_loss2.detach()) + 1e-8)
         return loss + reg_loss2 * self.alpha * beta2
+
+    def estimate_trajectories(self, x, indices=None, times=None, source=None):
+        """Equation 9: estimate the posterior expectation of the time-summed field."""
+        if self.upperbound:
+            raise ValueError('Trajectory estimators implement Eq. 9, not the per-frame upper bound')
+        S, B = x.shape[:2]
+        if indices is None:
+            indices = torch.arange(S, device=x.device, dtype=x.dtype) / S
+        _t = torch.rand(1, device=x.device, dtype=x.dtype) if times is None else times.reshape(1)
+        t = _t.reshape(*([1] * x.ndim))
+        noise = torch.randn_like(x) if source is None else source
+        xt = (1 - t) * x + (self.sig_min + (1 - self.sig_min) * t) * noise
+        target = ((1 - self.sig_min) * noise - x).sum(0)
+        observations = xt if self.flowcnn else xt.flatten(2)
+        velocities, smoothness = [], []
+        for _ in range(draw_count(self.estimator)):
+            prior = self.prior.rsample(B, S, device=x.device)
+            z = self.rt.decode_sequence(prior, observations, t=_t[0], indices=indices,
+                                        sample_history=self.sample_history)
+            fields = [self.vt(_t, xt[s], z[s]) if self.const else
+                      self.vt(_t, xt[s], z[s], s=indices[s]) for s in range(S)]
+            velocities.append(torch.stack(fields).sum(0))
+            smoothness.append(torch.diff(z, n=2, dim=0).square().sum(0).mean() / S
+                              if S > 2 else x.new_zeros(()))
+        loss = matching_loss(velocities, target, self.estimator) / S
+        regularizer = torch.stack(smoothness).mean()
+        energy = sum((v - target).square().mean() for v in velocities) / (S * len(velocities))
+        scale = energy.detach() / (regularizer.detach().abs() + 1e-8)
+        return loss + self.alpha * scale * regularizer
 
 

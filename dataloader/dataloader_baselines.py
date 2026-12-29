@@ -10,6 +10,21 @@ import numpy as np
 from torch.utils.data import DataLoader, Subset
 
 
+KANG_CELL_TYPES = frozenset(['CD14 Mono', 'CD4 T', 'B', 'CD16 Mono', 'CD8 T', 'T', 'NK', 'DC'])
+
+
+def validate_kang_cell_types(obs, label_key, split_key, train_split, val_split):
+    """CPA Kang has eight labels; split_B OOD intentionally contains only B cells."""
+    observed = set(obs[label_key].dropna())
+    if obs[label_key].isna().any() or observed != KANG_CELL_TYPES:
+        raise ValueError(f'Kang cell types differ: missing {sorted(KANG_CELL_TYPES - observed)}, '
+                         f'unexpected {sorted(observed - KANG_CELL_TYPES)}')
+    for name, value in [('train', train_split), ('validation', val_split)]:
+        present = set(obs.loc[obs[split_key] == value, label_key])
+        if present != KANG_CELL_TYPES:
+            raise ValueError(f'Kang {name} split is missing cell types: {sorted(KANG_CELL_TYPES - present)}')
+
+
 def _digest(values):
     return hashlib.sha256('\n'.join(map(str, values)).encode()).hexdigest()
 
@@ -34,6 +49,13 @@ def rna_datasets(config):
                                     feature_layer=getattr(data, 'feature_layer', None))
     if prepared.features.shape[1] != data.size:
         raise ValueError(f'RNA data.size={data.size}, but the file has {prepared.features.shape[1]} genes')
+    synthetic = getattr(getattr(config, 'experiment_protocol', None), 'synthetic_fixture', False)
+    if synthetic:
+        # The existing smoke generator has its own explicitly synthetic labels.
+        data.n_classes = len(prepared.label_to_int)
+    elif data.n_classes == len(KANG_CELL_TYPES):
+        validate_kang_cell_types(prepared.adata.obs, data.label_key, data.split_key,
+                                 data.train_split, data.val_split)
     if len(prepared.label_to_int) != data.n_classes:
         raise ValueError('RNA data.n_classes does not match the file cell types')
     if not np.isfinite(prepared.features).all():

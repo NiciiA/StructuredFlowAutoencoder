@@ -183,7 +183,7 @@ optional evaluation/RNA requirements. The shell entry point uses the active
 same environment.
 
 ```bash
-# Test the whole pipeline quickly (31 tiny jobs, sequentially)
+# Test the whole pipeline quickly (39 tiny jobs, sequentially)
 bash scripts/run_all.sh --smoke
 
 # Inspect every resolved full budget and data blocker without training
@@ -210,16 +210,76 @@ python scripts/make_report.py
 
 | Dataset | Models and estimators | Default seeds |
 |---|---|---|
-| Pinwheel, MNIST | VAE, FM, LatentFM, continuous SFA (`single`, `mean4`, `cross`), Mixture-SVAE, legacy Mixture-SFA (`single`), joint Mixture-SFA (`single`, `mean4`, `cross`) | 123, 124, 125 |
+| Pinwheel, MNIST | VAE, VampVAE, FM, deterministic-AE LatentFM, VAE-LatentFM, continuous SFA (`single`, `mean4`, `cross`), Mixture-SVAE, legacy Mixture-SFA (`single`), joint Mixture-SFA (`single`, `mean4`, `cross`) | 123, 124, 125 |
+| MNIST only | Deterministic-posterior SFA | 123, 124, 125 |
 | RNA-seq | VAE, FM, LatentFM, SFA (`single`) | 123 |
-| Pendulum | trajectory VAE, trajectory FM, trajectory LatentFM, GLD-SVAE, LDS-SFA (`single`) | 123 |
+| Pendulum | trajectory VAE, trajectory FM, trajectory LatentFM, GLD-SVAE, legacy mean-history LDS-SFA (`single`), sampled-history LDS-SFA (`single`, `mean4`, `cross`) | 123 |
 
-Full mode runs **75 training/evaluation jobs**, without reducing the configured
+Full mode runs **93 training/evaluation jobs**, without reducing the configured
 optimizer epochs. LatentFM trains its autoencoder, reloads the best validation
 checkpoint, freezes it, then fits the latent flow. Unified runs defer legacy
 in-training sample/likelihood hooks to explicit checkpoint evaluation; training
 and validation objectives and optimizer budgets are retained. The corrected
 scheduler cadence is documented below. Standalone runners keep their defaults.
+
+The original 75 jobs retain their configurations and budgets. The additions are
+15 Pinwheel/MNIST runs plus three sampled-history Pendulum runs. Keeping the legacy
+Pendulum single and a corrected matched triple was explicitly chosen, giving 93
+rather than 92. New outputs have distinct model directories; old checkpoints,
+metrics and historical CNF files are preserved. `run_colab.ipynb` is unchanged and
+its existing CUDA command includes the additions automatically. No new dependency
+is required.
+
+### Paper comparisons
+
+`pinwheel_vampvae.yml`, `mnist_vampvae.yml`, `pinwheel_latentfm_vae.yml`,
+`mnist_latentfm_vae.yml`, and `mnist_deterministic.yml` define the new models.
+The deterministic SFA still trains the conditional SFA vector field, using the
+Gaussian encoder mean instead of a posterior draw; it is not a separate AE.
+VampVAE uses a learned pseudo-input mixture prior. VAE-LatentFM first fits a VAE,
+then jointly trains its ELBO and latent flow. The original deterministic-AE
+LatentFM still freezes its encoder/decoder in stage two. Author baseline source
+and configurations are unavailable, so these are explicitly labelled local
+reconstructions. Table 1's `0.496 (0.145)` refers to deterministic-AE and VAE
+LatentFM respectively, not a standard deviation.
+
+`pendulum_sampled.yml` preserves the original architecture and 301-epoch budget.
+Its sampler conditions on previous sampled states and keeps recurrent layers
+within each trajectory. The separate legacy `pendulum.yml` mean-history sampler
+and checkpoints remain unchanged. Mean4 averages four independent complete
+trajectory fields; cross multiplies residuals from two independent draws. Both
+apply the square/product after the time sum, as in Equation 9.
+
+After each compatible completed fit, the runner saves a separate `paper-v1`
+evaluation under `attempt_NNN/paper_v1/<signature>/attempt_NNN/`. Existing fits
+receive evaluation only; original completion records and generic metrics are not
+rewritten. Failed paper evaluations retry without training. Reports include
+`results/paper_comparison.md`, with published values, measured seed aggregates,
+protocol differences and links to samples/latent plots. Full and smoke records,
+posterior families and incompatible protocols are kept separate. Loss/gradient
+variance comparisons resample all three estimators at one fixed parameter
+fingerprint, minibatch, source noise and time grid; they make no optimizer update.
+
+Full paper-oriented evaluation uses 10,000 Pinwheel samples, 1,000 MNIST test
+images, and 300 Pendulum windows. Pinwheel exact batch EMD is reported with the
+released cost rescaling and raw coordinate units, with aggregate-posterior and
+fixed-prior generation kept separate. MNIST EMNIST OOD uses the balanced official
+test split, digits 0–9 and letters A–J, 50 examples per class. Both official
+EMNIST download endpoints failed during local verification. If they remain
+unavailable, provide the official balanced IDX files in `data/EMNIST/raw/` and
+rerun the same command; valid ID metrics are retained and OOD is retried. The
+uncompressed filenames are `emnist-balanced-test-images-idx3-ubyte` and
+`emnist-balanced-test-labels-idx1-ubyte`.
+
+Likelihoods sum dimensions and average observations in transformed input space.
+Unavailable deterministic densities remain N/A. Literal softNMI Equation 16 has
+maximum 0.5, inconsistent with the published Table 3 values; both the literal and
+conventional factor-two scores are saved separately, without equating them.
+Pendulum cache targets are Cartesian endpoints, so they cannot establish the
+paper's angle/angular-velocity RMSE. Raw Cartesian and pixel/row observation RMSE
+are separately named. Kang retains all eight labels from the official CPA file,
+including generic `T`; the paper's text says seven, but Figure 5 labels 0–7 and
+the released loader contains no `T` filter. See the comparison report for the author-code audit.
 
 Pinwheel's main `sfa` experiments use `configs/pinwheel_gaussian.yml` and the
 existing `GaussianPrior` implementation for `single`, `mean4` and `cross`.
@@ -277,21 +337,24 @@ the old wrapper divided epoch calls by a per-class batch count. This schedule
 correction is an explicit adaptation; warmup counts, initial learning rates,
 AdamW settings and total epochs are retained. Simple baseline optimizers use
 constant learning rates, as documented local designs. Native ODE integration
-retains adaptive `dopri5`, `atol=rtol=1e-8`; baseline FM uses its configured
+retains adaptive `dopri5`, `atol=rtol=1e-5` for observation decoding/likelihoods
+(`1e-8` for historical CNF posteriors); baseline FM uses its configured
 100-step midpoint sampler. Native MNIST uses the released runner's 784-wide
 input context (the YAML `hidden_dim=512` is unused), and native SCFM uses its
 released setup's default `sig_min=1e-4` (YAML `flow.sig_min` is unused).
 
-Dry-run saves `results/full_plan.md` and `full_plan.json` with all 75 effective
+Dry-run saves `results/full_plan.md` and `full_plan.json` with all 93 effective
 configurations, seed lists, sample counts, dimensions, optimizers, schedules,
 training commands, evaluation commands and data blockers. The checkpoint name in
 evaluation commands is selected by validation during training, not guessed in
 advance. Dry-run loads no model or checkpoint and starts no optimizer.
 
 Kang requires the complete processed `kang_normalized_hvg.h5ad`, preserving all
-source cells, 5,000 genes, seven cell types, treated/control `condition` metadata
-and original `split_B` memberships. Full mode checks schema, split coverage, counts
-and a file fingerprint. The released repository does not supply the processed
+source cells, 5,000 genes, eight cell types, treated/control `condition` metadata
+and original `split_B` memberships. Full mode checks schema, split coverage, counts,
+a file fingerprint and all eight labels in training and validation. The `split_B` OOD set intentionally
+contains treated B cells only; it is not required to contain every class. No
+normalization, HVG selection, labels or source H5AD contents are changed. The released repository does not supply the processed
 cohort or an executable filtering recipe, so historical filtering/cohort
 completeness cannot be certified from a filename or shape alone; this limitation
 and a missing source file are reported explicitly. No synthetic replacement is

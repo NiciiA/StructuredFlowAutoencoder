@@ -8,6 +8,10 @@ import numpy as np
 
 
 def posterior_family(model, config):
+    if model in ('lds_sfa', 'lds_sfa_sampled'):
+        return 'gaussian_sample_history_fullcov' if config.get('flow', {}).get('sample_history') else 'gaussian_mean_history_fullcov'
+    if model == 'sfa_deterministic':
+        return 'deterministic'
     if model not in ('sfa', 'sfa_cnf'):
         return None
     fixed = config.get('flow', {}).get('fix_z')
@@ -75,8 +79,10 @@ def dataset_details(data_json, smoke):
                     raise ValueError(f'Full Kang needs 5,000 HVGs, found {cohort.n_vars}')
                 if any(key not in cohort.obs or cohort.obs[key].isna().any() for key in required):
                     raise ValueError(f'Kang metadata missing/incomplete; required: {required}')
-                if cohort.obs[data['label_key']].nunique() != 7:
-                    raise ValueError('Kang must retain all seven cell types')
+                if not smoke:
+                    from dataloader.dataloader_baselines import validate_kang_cell_types
+                    validate_kang_cell_types(cohort.obs, data['label_key'], data['split_key'],
+                                             data['train_split'], data['val_split'])
                 if not smoke and (cohort.obs['condition'].nunique() < 2 or '_smoke_fixtures' in path.resolve().parts):
                     raise ValueError('Full Kang requires real treated/control cohort metadata; smoke fixtures are not accepted')
                 for split, value in [('train', data['train_split']), ('validation', data['val_split']), ('test', data['test_split'])]:
@@ -87,6 +93,7 @@ def dataset_details(data_json, smoke):
                 if sum(facts[key + '_samples'] for key in ['train', 'validation', 'test']) != cohort.n_obs:
                     raise ValueError('Configured Kang splits must cover the entire supplied cohort')
                 facts.update(cells=cohort.n_obs, genes=cohort.n_vars,
+                             cell_type_counts={str(k): int(v) for k, v in cohort.obs[data['label_key']].value_counts().items()},
                              condition_counts={str(k): int(v) for k, v in cohort.obs['condition'].value_counts().items()} if 'condition' in cohort.obs else {},
                              preprocessing_verification='Source schema/counts verified; exact filtering/cohort provenance not independently available in the author release. No claim of exact reproduction.')
                 facts['sources'][str(path.resolve())] = file_hash(path)
@@ -115,16 +122,21 @@ def dataset_details(data_json, smoke):
 
 def training_schedule(job, config):
     training = config['training']
-    stages = {'autoencoder': training['ae_epochs'], 'flow': training['flow_epochs']} if job['model'] == 'latentfm' else {job['model']: training['n_epochs']}
+    stages = {'autoencoder': training['ae_epochs'], 'flow': training['flow_epochs']} if job['model'] in ('latentfm', 'latentfm_vae') else {job['model']: training['n_epochs']}
     smoke = config['experiment_protocol']['mode'] == 'smoke'
-    native = job['model'] in ('sfa', 'sfa_cnf', 'mixture_sfa', 'mixture_sfa_joint', 'lds_sfa')
+    native = job['model'] in ('sfa', 'sfa_cnf', 'sfa_deterministic', 'mixture_sfa', 'mixture_sfa_joint', 'lds_sfa', 'lds_sfa_sampled')
     return dict(epochs=stages, batch_size=training['batch_size'], max_steps=2 if smoke and native else -1,
                 limit_train_batches=2 if smoke else 1., limit_val_batches=1 if smoke else 1., early_stopping=False,
                 optimizer='AdamW', optim=config['optim'], checkpoint_selection='best validation loss, per stage',
                 source=config['experiment_protocol']['budget_source'],
                 lr_schedule=('Author warmup/cosine, manual epoch cadence corrected and explicitly recorded' if native else 'constant learning rate; local baseline design'),
-                integration=(dict(method='dopri5', atol=1e-8, rtol=1e-8, mps_time_dtype='float32') if native else
-                             dict(method='midpoint', steps=config['sample']['steps']) if job['model'] in ('fm', 'latentfm') else None),
+                integration=(dict(observation=dict(method='dopri5', atol=1e-5, rtol=1e-5,
+                                                    existing_fallback='midpoint'),
+                                  posterior=dict(method='dopri5', atol=1e-8, rtol=1e-8)
+                                  if config.get('flow', {}).get('fix_z') is False else None,
+                                  mps_time_dtype='float32') if native else
+                             dict(method='midpoint', steps=config['sample']['steps'])
+                             if job['model'] in ('fm', 'latentfm', 'latentfm_vae') else None),
                 implementation_notes=['Native MNIST vector-field hidden_dim is 784 (YAML hidden_dim=512 is not consumed by the released runner).',
                                       'Native continuous/mixture SCFM uses default sig_min=1e-4; YAML flow.sig_min is not consumed by the released setup.'] if native else [])
 

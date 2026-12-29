@@ -1,0 +1,58 @@
+training:
+  batch_size: 256
+  n_epochs: 201
+  n_iters: 20001
+  snapshot_freq: 10
+  snapshot_sampling: true
+  alpha: 0.01
+  clipval: 1.0
+test:
+  begin_ckpt: 100
+  end_ckpt: 300000
+  batch_size: 500
+data:
+  n_classes: 10
+  dataset: MNIST
+  samplesize: 5000
+  test_samplesize: 300
+  size: 28
+  channel: 1
+  num_workers: 0
+  dtype: torch.float32
+  logit_transform: true
+  in_sample: true
+sample:
+  n_gen: 100
+model:
+  path: ot
+  nllk: true
+  v: 0.1
+  ngf: 800
+  mod_ch: 24
+  depth: 3
+  type: mlp
+  hidden_dim: 512
+  freqs: 20
+  unet: false
+optim:
+  weight_decay: 0.0001
+  lr: 0.0005
+  multiplier: 0.4
+  clip_value: 1.0
+  eps: 1.0e-08
+flow:
+  z_dim: 32
+  pi_dim: 10
+  n_comp: 10
+  mod_ch: 16
+  ngf: 800
+  mul: 2.0
+  fix_z: true
+  fix_pi: true
+  beta: 1.0
+  freqs: 4
+  depth: 1
+  cnn: false
+  posterior_deterministic: true
+budget_source: Author mnist.yml budget and networks; local deterministic-posterior
+  reconstruction using the Gaussian mean. No released toggle for the Table 2 variant.

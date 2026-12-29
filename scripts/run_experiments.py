@@ -18,7 +18,7 @@ import torch
 import yaml
 
 from compat import select_device
-from experiment_audit import dataset_details, training_schedule, save_plan, posterior_family, read_run_record
+from experiment_audit import dataset_details, training_schedule, save_plan, posterior_family, read_run_record, file_hash
 
 
 PAPER = 'https://proceedings.iclr.cc/paper_files/paper/2026/file/f6fbaf131fa71b036d7b8c49379f3af4-Paper-Conference.pdf'
@@ -30,6 +30,11 @@ def experiment_matrix():
     for dataset in ['pinwheel', 'mnist']:
         for model in ['vae', 'fm', 'latentfm']:
             jobs.append(dict(dataset=dataset, model=model, runner=f'{dataset}_{model}', config=f'{dataset}_{model}.yml'))
+        for model in ['vampvae', 'latentfm_vae']:
+            jobs.append(dict(dataset=dataset, model=model, runner=f'{dataset}_{model}', config=f'{dataset}_{model}.yml'))
+        if dataset == 'mnist':
+            jobs.append(dict(dataset=dataset, model='sfa_deterministic', runner='mnist_sfa_deterministic',
+                             config='mnist_deterministic.yml', estimator='single'))
         for estimator in ['single', 'mean4', 'cross']:
             config = 'pinwheel_gaussian.yml' if dataset == 'pinwheel' else 'mnist.yml'
             jobs.append(dict(dataset=dataset, model='sfa', runner=dataset, config=config, estimator=estimator))
@@ -45,6 +50,9 @@ def experiment_matrix():
     for model in ['vae', 'fm', 'latentfm', 'gld_svae']:
         jobs.append(dict(dataset='pendulum', model=model, runner=f'pendulum_{model}', config=f'pendulum_{model}.yml'))
     jobs.append(dict(dataset='pendulum', model='lds_sfa', runner='pendulum', config='pendulum.yml', estimator='single'))
+    for estimator in ['single', 'mean4', 'cross']:
+        jobs.append(dict(dataset='pendulum', model='lds_sfa_sampled', runner='pendulum',
+                         config='pendulum_sampled.yml', estimator=estimator))
     return jobs
 
 
@@ -181,12 +189,12 @@ def prepare_config(job, seed, args):
             config['smoke_fixture_error'] = str(error)
         config['sample'].update(n_gen=16, steps=4)
         evaluation.update(n_samples=args.eval_samples or 16, projections=8)
-        if job['model'] in ('vae', 'fm', 'latentfm', 'mixture_svae', 'gld_svae'):
+        if job['model'] in ('vae', 'fm', 'latentfm', 'vampvae', 'latentfm_vae', 'mixture_svae', 'gld_svae'):
             training.update(batch_size=16, n_epochs=1, ae_epochs=1, flow_epochs=1)
     config['experiment_protocol'] = {
         'paper': PAPER, 'exact_reproduction': False,
         'author_revision': AUTHOR_REVISION,
-        'budget_source': config.get('budget_source', 'Author YAML '+job['config'] if job['model'] in ('sfa', 'sfa_cnf', 'mixture_sfa', 'mixture_sfa_joint', 'lds_sfa') else 'Local baseline matched to the corresponding author schedule; architecture adaptations documented.'),
+        'budget_source': config.get('budget_source', 'Author YAML '+job['config'] if job['model'] in ('sfa', 'sfa_cnf', 'sfa_deterministic', 'mixture_sfa', 'mixture_sfa_joint', 'lds_sfa', 'lds_sfa_sampled') else 'Local baseline matched to the corresponding author schedule; architecture adaptations documented.'),
         'budget_unit': 'epochs; legacy n_iters is unused by these Lightning runners',
         'mode': 'smoke' if args.smoke else 'full',
         'synthetic_fixture': args.smoke and job['dataset'] in ('rnaseq', 'pendulum'),
@@ -218,6 +226,10 @@ def deviations(job, smoke):
         notes.append('Paper RMSE reduction/units are not fully specified; pixel RMSE and the repository reduction are saved separately.')
     if job['model'] in ('vae', 'latentfm', 'fm'):
         notes.append('Simple two-layer baselines use the matching SFA width (200/800/800/1024); budgets are explicit local adaptations, not unpublished author baseline settings.')
+    if job['model'] in ('vampvae', 'latentfm_vae', 'sfa_deterministic'):
+        notes.append('Paper-described model reconstructed locally; author baseline code/configuration is not released. Architecture/budget choices are explicit adaptations.')
+    if job['model'] == 'lds_sfa_sampled':
+        notes.append('Sample-history posterior correction; matched single/mean4/cross trajectories. Original mean-history single remains a separate legacy experiment.')
     if smoke:
         notes.append('Smoke budget only. RNA/Pendulum use labeled synthetic fixtures when selected; no scientific performance conclusion.')
     return notes
@@ -291,17 +303,65 @@ def job_seeds(job, args):
     return seeds[:1] if args.smoke or job['dataset'] not in ('pinwheel', 'mnist') else seeds
 
 
-def evaluation_command(job, seed, device, attempt, config, checkpoint, smoke):
+def evaluation_command(job, seed, device, attempt, config, checkpoint, smoke, paper=False):
+    count = (16 if smoke else dict(pinwheel=10000, mnist=1000, pendulum=300).get(job['dataset'], config['evaluation']['n_samples'])) if paper else config['evaluation']['n_samples']
     command = [sys.executable, str(ROOT / 'src_sfa/compare.py'), '--output', str((attempt / 'evaluation.csv').resolve()),
-               '--seed', str(config['evaluation'].get('seed', seed)), '--max-samples', str(config['evaluation']['n_samples']),
-               '--n-gen', str(config['evaluation']['n_samples']), '--projections', str(config['evaluation']['projections']),
+               '--seed', str(config['evaluation'].get('seed', seed)), '--max-samples', str(count),
+               '--n-gen', str(count), '--projections', str(config['evaluation']['projections']),
                '--split', config['evaluation']['split'], '--figures-dir', str((attempt / 'figures').resolve()),
-               '--diagnostics', '--gradient-repeats', str(4 if smoke else 16)]
-    if job['model'] in ('vae', 'fm', 'latentfm', 'mixture_svae', 'gld_svae'):
+               '--diagnostics', '--gradient-repeats', str(4 if smoke else 8 if paper else 16)]
+    if paper:
+        command.append('--paper-evaluation')
+        if smoke:
+            command.append('--paper-smoke')
+    if job['model'] in ('vae', 'fm', 'latentfm', 'vampvae', 'latentfm_vae', 'mixture_svae', 'gld_svae'):
         command.extend(['--checkpoints', checkpoint])
     else:
         command.extend(['--sfa-checkpoint', checkpoint, '--sfa-config', str((attempt / 'effective.yml').resolve()), '--sfa-runner', job['runner']])
     return command
+
+
+def run_paper_evaluation(job, seed, args, device, base):
+    """Evaluate an existing fit into new files; never replace its measured results."""
+    if not getattr(args, 'paper_evaluation', False) or job['dataset'] == 'rnaseq':
+        return 'skipped'
+    from paper_evaluation import PROTOCOL
+    evaluation_code = hashlib.sha256(b''.join((ROOT / 'src_sfa' / name).read_bytes()
+                                    for name in ['paper_evaluation.py', 'scfm.py', 'compare.py'])).hexdigest()
+    signature = dict(protocol=PROTOCOL, checkpoint_sha256=file_hash(base['checkpoint']),
+                     config=base['config'], smoke=args.smoke, evaluation_code=evaluation_code)
+    key = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()[:12]
+    root = Path(base['attempt']) / 'paper_v1' / key
+    root.mkdir(parents=True, exist_ok=True)
+    record_file = root / 'metrics.json'
+    if record_file.exists() and json.loads(record_file.read_text()).get('status') == 'completed':
+        return 'skipped'
+    attempt = next_attempt(root)
+    attempt.mkdir()
+    (attempt / 'effective.yml').write_text(yaml.safe_dump(base['config'], sort_keys=False))
+    record = dict(base, status='running', metrics={}, source_attempt=base['attempt'],
+                  attempt=str(attempt.resolve()), evaluation_protocol=PROTOCOL,
+                  paper_evaluation_signature=key,
+                  paper_evaluation_code_hash=source_hash(), stage='paper_evaluation', started_at=timestamp())
+    write_json(record_file, record)
+    command = evaluation_command(job, seed, device, attempt, base['config'], base['checkpoint'], args.smoke, paper=True)
+    record['evaluation_command'] = command
+    print(f"  Paper evaluation only: {job['dataset']}/{job['model']}/{job.get('estimator', '-')} seed {seed}", flush=True)
+    try:
+        run_command(command, attempt / 'evaluate.log', dict(os.environ, SFA_DEVICE=str(device)))
+        row = json.loads((attempt / 'evaluation.json').read_text())[0]
+        record.update(status='completed', metrics=row['metrics'], paper_protocol=row['protocol'],
+                      estimator_comparison=row.get('estimator_comparison'), figures=row.get('figures', []))
+        if row['protocol'].get('ood_status') == 'blocked':
+            record.update(status='failed', error='OOD data blocked: ' + row['protocol']['ood_error'])
+            print('  Valid ID metrics saved; OOD data unavailable. Evaluation-only retry remains pending.', flush=True)
+    except Exception as error:
+        record.update(status='failed', error=str(error))
+        print('  Paper evaluation failed; completed training is preserved:', str(error).splitlines()[0], flush=True)
+    record['completed_at'] = timestamp()
+    write_json(attempt / 'metrics.json', record)
+    write_json(record_file, record)
+    return record['status']
 
 
 def resolved_plan(jobs, args, device):
@@ -322,6 +382,9 @@ def resolved_plan(jobs, args, device):
                                 posterior_family=posterior_family(job['model'], config),
                                 output_directory=str(run_directory(job, seed, args)),
                                 train_command=train_command(job, seed, device, attempt, args.smoke),
+                                paper_evaluation_command=evaluation_command(job, seed, device, attempt, config,
+                                    '<existing or selected checkpoint>', args.smoke, paper=True)
+                                    if not facts['blockers'] and job['dataset'] != 'rnaseq' else None,
                                 evaluation_command=evaluation_command(job, seed, device, attempt, config, '<checkpoint selected by validation during training>', args.smoke) if not facts['blockers'] else None))
     return entries
 
@@ -351,7 +414,7 @@ def run_job(job, seed, args, device, code_hash):
     if (not args.force and previous.get('status') == 'completed' and compatible
             and Path(previous.get('checkpoint', '')).is_file()):
         print(f"SKIP completed: {job['dataset']}/{job['model']}/{job.get('estimator', '-')}/seed_{seed}", flush=True)
-        return 'skipped'
+        return run_paper_evaluation(job, seed, args, device, previous)
     attempt = next_attempt(directory)
     attempt.mkdir()
     config_path = attempt.resolve() / 'effective.yml'
@@ -365,7 +428,7 @@ def run_job(job, seed, args, device, code_hash):
     record['code_hash'] = code_hash
     record['posterior_family'] = posterior_family(job['model'], config)
     record['posterior_conditioning'] = config.get('flow', {}).get('posterior_conditioning')
-    baseline = 'svae' in job['model'] or job['model'] in ('vae', 'fm', 'latentfm')
+    baseline = 'svae' in job['model'] or job['model'] in ('vae', 'fm', 'latentfm', 'vampvae', 'latentfm_vae')
     summary_name = 'summary.json' if baseline else 'comparison_summary.json'
     previous_log = Path(previous.get('attempt', directory)) / 'exp/logs' / job['runner']
     if previous.get('checkpoint') and Path(previous['checkpoint']).is_file():
@@ -452,11 +515,16 @@ def run_job(job, seed, args, device, code_hash):
     record.update(completed_at=timestamp(), elapsed_seconds=time.perf_counter() - started)
     write_json(attempt / 'metrics.json', record)
     write_json(record_file, record)
+    if record['status'] == 'completed':
+        paper_status = run_paper_evaluation(job, seed, args, device, record)
+        if paper_status == 'failed':
+            return 'failed'
     return record['status']
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.set_defaults(paper_evaluation=True)
     parser.add_argument('--all', action='store_true')
     parser.add_argument('--smoke', action='store_true')
     parser.add_argument('--dataset', choices=['pinwheel', 'mnist', 'rnaseq', 'pendulum'])

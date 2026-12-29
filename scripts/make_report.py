@@ -98,6 +98,8 @@ def make_report(root=Path('results')):
     current_attempts = {str(Path(r['attempt']).resolve()) for r in records if r.get('attempt')}
     historical_failures = []
     for path in root.glob('**/attempt_*/metrics.json'):
+        if 'paper_v1' in path.parts:
+            continue
         if str(path.parent.resolve()) not in current_attempts:
             record = read_run_record(path)
             if record.get('status') == 'failed' and not historical_pinwheel_cnf(record['dataset'], record['model'], record.get('config', {})):
@@ -341,6 +343,8 @@ def make_report(root=Path('results')):
     comparison_figures(completed, root)
     model_panels(completed, root)
     metric_figures(completed, root)
+    from paper_report import write_paper_comparison
+    write_paper_comparison(root, records)
     print(f'Reports: {root / "summary.md"}, summary.tex, summary.csv')
     return records
 

@@ -41,8 +41,6 @@ class FlowMatchingLightningModule(DeviceLightningModule):
 
     def setup(self, stage=None):
         super().setup(stage)
-        if getattr(self.config, 'scfm_estimator', 'single') != 'single':
-            raise ValueError('LDS-SFA currently supports the original single estimator only')
         if not self.config.model.cnn:
             self.priory = self.standard_normal(self.p**2)
         else:
@@ -52,7 +50,9 @@ class FlowMatchingLightningModule(DeviceLightningModule):
             self.vt, self.rt, self.prior,
             alpha=self.config.training.alpha,
             const=self.config.model.const,
-            flowcnn=self.config.flow.cnn)
+            flowcnn=self.config.flow.cnn,
+            estimator=getattr(self.config, 'scfm_estimator', 'single'),
+            sample_history=getattr(self.config.flow, 'sample_history', False))
 
 
     def forward(self, n, x, z, indices=None):
