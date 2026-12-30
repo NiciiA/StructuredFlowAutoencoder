@@ -17,10 +17,10 @@ from models.nn import *
 torch.set_printoptions(precision=3)
 
 class GaussianPrior(nn.Module):
-    def __init__(self, x_features: int, z_features: int, freqs: int=2, **kwargs):
+    def __init__(self, x_features: int, z_features: int, freqs: int=2, input_layer_norm=True, **kwargs):
         super().__init__()
         self.embx = nn.Sequential(
-            nn.LayerNorm(x_features),
+            nn.LayerNorm(x_features) if input_layer_norm else nn.Identity(),
             # nn.Tanh()
         )
         self.hyper =  nn.Sequential(

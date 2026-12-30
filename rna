@@ -1,0 +1,17 @@
+#!/bin/sh
+# One entry point. No experiment starts without an explicit action.
+set -eu
+cd "$(dirname "$0")"
+if [ ! -x .venv/bin/python ]; then echo "Missing project environment .venv" >&2; exit 1; fi
+export PYTHONPATH="$PWD/src_sfa:$PWD" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+export SFA_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 NUMBA_NUM_THREADS=1
+export MPLBACKEND=Agg MPLCONFIGDIR="$PWD/.runtime/mpl" NUMBA_CACHE_DIR="$PWD/.runtime/numba"
+export XDG_CACHE_HOME="$PWD/.runtime/cache"
+mkdir -p "$MPLCONFIGDIR" "$NUMBA_CACHE_DIR" "$XDG_CACHE_HOME"
+case "${1:-plan}" in
+  run|train|analyze)
+    if [ -x /usr/bin/caffeinate ]; then
+      exec /usr/bin/caffeinate -i .venv/bin/python -m rna_study.cli "$@"
+    fi ;;
+esac
+exec .venv/bin/python -m rna_study.cli "$@"

@@ -1,0 +1,31 @@
+# Only ./rna uses this protocol. Smoke limits are applied in memory.
+protocol: kang_rna_v2
+file: data/kang_normalized_hvg.h5ad
+sha256: f04d4d31cc5ff56588e34cb305cdf52b3eddaad273192857a95dd7f5bea1c437
+seeds: [0, 1, 2]
+split_seed: 123
+evaluation_seed: 123
+holdout: 500
+batch: 256
+eval_batch: 32
+latent_dim: 32
+width: 800
+lr: 0.001
+# All VAE seeds use the base rate through epoch 60, then switch at epoch 61.
+vae_lr_after_epoch: 60
+vae_late_lr: 0.0003
+weight_decay: 0.0001
+save_every: 10
+epochs:
+  sfa: 200
+  autoencoder: 50
+  flow: 150
+  vae: 200
+flow_steps: 100
+cluster_counts: [6, 7, 8, 9, 10]
+kmeans_first_seed: 42
+kmeans_repeats: 20
+resamples: 30
+vendi_sizes: [100, 250, 500, 1000, 1226, 2000]
+neighbors: 10
+tsne_perplexity: 30

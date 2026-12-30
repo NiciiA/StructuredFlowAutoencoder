@@ -1,6 +1,8 @@
 """Local dtype/device handling for the runners and ODE solvers."""
 
 import os
+import json
+from pathlib import Path
 import torch
 import pytorch_lightning as pl
 from pytorch_lightning.strategies import DDPStrategy
@@ -50,6 +52,27 @@ def prepare_models(runner):
 
 
 class DeviceLightningModule(pl.LightningModule):
+    def on_before_backward(self, loss):
+        if getattr(self.config, 'protocol', None) == 'paper_mac_v1' and not torch.isfinite(loss).all():
+            raise FloatingPointError(f'Non-finite training loss at global step {self.global_step}')
+
+    def on_validation_batch_end(self, outputs, batch, batch_idx, dataloader_idx=0):
+        if (getattr(self.config, 'protocol', None) == 'paper_mac_v1'
+                and torch.is_tensor(outputs) and not torch.isfinite(outputs).all()):
+            raise FloatingPointError(f'Non-finite validation loss at batch {batch_idx}')
+
+    def on_save_checkpoint(self, checkpoint):
+        if getattr(self.config, 'protocol', None) == 'paper_mac_v1':
+            from hashlib import sha256
+            checkpoint['paper_mac'] = dict(
+                runner=self.args.runner, seed=self.args.seed,
+                config_sha256=sha256(Path(self.args.config_path).read_bytes()).hexdigest(),
+                smoke=bool(self.args.smoke_test), dtype=str(next(self.parameters()).dtype))
+
+    def on_load_checkpoint(self, checkpoint):
+        if getattr(self.config, 'protocol', None) == 'paper_mac_v1':
+            validate_paper_checkpoint(checkpoint, self.args.config_path, self.args.smoke_test)
+
     def setup(self, stage=None):
         # Lightning calls setup before moving the model to the accelerator.
         device = self._trainer.strategy.root_device if self._trainer else self.device
@@ -116,3 +139,37 @@ def trainer_runtime_kwargs(args):
         kwargs.update(max_steps=2, limit_train_batches=2, limit_val_batches=1,
                       num_sanity_val_steps=0, enable_progress_bar=False, log_every_n_steps=1)
     return kwargs
+
+def resolve_checkpoint(args, resume=False):
+    """Select a recorded validation winner, or the latest state for a restart."""
+    folder = Path(args.log_path)
+    explicit = getattr(args, 'checkpoint', None)
+    if explicit:
+        source = Path(explicit)
+    elif resume:
+        source = folder / 'last.ckpt'
+    else:
+        summary = folder / 'comparison_summary.json'
+        winner = json.loads(summary.read_text()).get('checkpoint') if summary.is_file() else None
+        if winner:
+            source = folder / Path(winner).name
+        else:
+            candidates = list(folder.glob('best-checkpoint-*.ckpt'))
+            if len(candidates) != 1:
+                raise ValueError('Specify --checkpoint explicitly. No unique validation winner in ' + str(folder))
+            source = candidates[0]
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    return str(source.resolve())
+
+
+def fit_checkpoint(args):
+    return resolve_checkpoint(args, resume=True) if args.resume_training else None
+
+def validate_paper_checkpoint(checkpoint, config_path, smoke):
+    from hashlib import sha256
+    mark = checkpoint.get('paper_mac', {})
+    if mark.get('dtype') != 'torch.float64':
+        raise ValueError('Paper profiles on this Mac require float64 checkpoints')
+    if mark.get('smoke') != smoke or mark.get('config_sha256') != sha256(Path(config_path).read_bytes()).hexdigest():
+        raise ValueError('Checkpoint mode/profile mismatch. Keep smoke and formal runs separate.')

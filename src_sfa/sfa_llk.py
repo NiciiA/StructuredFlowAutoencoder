@@ -55,6 +55,7 @@ class LLK(nn.Module):
                  **kwargs):
         super().__init__()
 
+        self.film_time = kwargs.pop("film_time", False)
         self.model_type = model
         self.x_features = x_features
         self.in_ch = in_ch
@@ -153,7 +154,11 @@ class LLK(nn.Module):
             # nn.Tanh()
         )
 
-        self.fc_pre = nn.Linear(self.hidden_dim + self.dtemb, self.hidden_dim)
+        if self.film_time:
+            self.fc_pre = nn.Linear(self.x_flat_dim, self.hidden_dim)
+            self.time_modulation = nn.Linear(self.dtemb, 2 * self.hidden_dim)
+        else:
+            self.fc_pre = nn.Linear(self.hidden_dim + self.dtemb, self.hidden_dim)
         
         self.fc_post = nn.Sequential(
             MLP(
@@ -297,8 +302,12 @@ class LLK(nn.Module):
         x_flat = x.flatten(start_dim=1) if is_img else x
         temb = temb.expand(*x_flat.shape[:-1], -1)
 
-        h = self.fc_pre(torch.cat([x_flat, temb], dim=-1))
-        h = h * (1 + self.embz_scale(z)) + self.embz_shift(z)
+        if self.film_time:
+            scale, shift = self.time_modulation(temb).chunk(2, dim=-1)
+            h = self.fc_pre(x_flat) * (1 + self.embz_scale(z) + scale) + self.embz_shift(z) + shift
+        else:
+            h = self.fc_pre(torch.cat([x_flat, temb], dim=-1))
+            h = h * (1 + self.embz_scale(z)) + self.embz_shift(z)
         out = self.fc_post(h)
         return out.view(input_shape) if is_img else out
         

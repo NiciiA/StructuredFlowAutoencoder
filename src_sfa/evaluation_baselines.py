@@ -54,7 +54,12 @@ def evaluation_data(config, seed, limit, data_root='data', return_indices=False)
             if split not in ('validation', 'test') or split not in datasets:
                 raise ValueError(f'Held-out split {split!r} is unavailable; configure an independent test_root for Pendulum test evaluation')
             dataset = datasets[split]
-            indices = np.random.permutation(len(dataset))[:limit].tolist()
+            if config.data.dataset == 'PENDULUM' and getattr(config.data, 'one_window_per_trajectory', False):
+                width = dataset.windows_per_trajectory
+                episodes = np.random.permutation(len(dataset) // width)[:limit]
+                indices = (episodes * width + np.random.randint(width, size=len(episodes))).tolist()
+            else:
+                indices = np.random.permutation(len(dataset))[:limit].tolist()
             batch = next(iter(DataLoader(dataset, batch_size=len(indices), sampler=indices, num_workers=0)))
             if return_indices and config.data.dataset == 'PENDULUM':
                 return batch[0], batch[1], batch[2]

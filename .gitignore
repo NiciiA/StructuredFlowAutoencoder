@@ -49,3 +49,6 @@ src_vae/*
 # unused configs (no matching runner)
 configs/cifar.yml
 configs/lds.yml
+
+# Local checks and package cache
+.runtime/
