@@ -4,31 +4,35 @@ Flow matching framework for generative modeling with mixture latent variables ac
 
 ## Additional experiments
 
-Open `notebooks/additional_experiments.ipynb` after the normal project setup.
-In Colab, run the setup/Drive/data cells in `run_colab.ipynb` first, then use
-File → Open notebook → GitHub to open the new notebook from the same repository.
-Sync this notebook and the new helper scripts to that checkout first.
-Set `PROJECT` if your checkout path differs. It uses the existing `results` symlink,
-so `results/additional_experiments/` is saved directly to the same Drive folder.
+Open `notebooks/additional_experiments.ipynb` in Colab (File → Open notebook → GitHub),
+run **Setup**, then **Run all experiments**. Setup clones the repository if missing,
+installs the existing pip requirements and mounts Drive. Set `REPO_URL`, `PROJECT`
+or `DRIVE_PROJECT` if needed. It uses the same Drive folder as `run_colab.ipynb`,
+with `results`, `data` and `data_test` symlinked there before any experiments.
 Locally, activate `.venv` and open the notebook in your notebook editor.
 
-The notebook adds latent-dimension plots, inference-only Euler/RK4/dopri5
-comparisons, frozen MNIST linear classifiers, Student t confidence intervals and
-a plain-language reproduction audit. Default evaluations use small subsets;
-set `EVAL_LIMIT=None` for the configured latent-sensitivity evaluation counts,
-and `PROBE_TRAIN=54000`, `PROBE_TEST=10000` for the full classifier split.
-Quick, smoke and full results are identified in their saved metadata. Evaluation
-caches include the checkpoint contents, configuration, data subset, device and code.
+The one-line `run_all_additional_experiments()` cell runs latent dimensions,
+inference-only ODE solvers, frozen MNIST classifiers, confidence intervals and the
+reproduction audit in sequence. It **trains missing requested dimensions at full
+budgets** and resumes interrupted fits from their last epoch checkpoint. It reuses
+compatible completed checkpoints and matching evaluation caches. Each stage also
+has its own cell using the same functions; use `train_missing=False` for evaluations
+alone. Failures are reported while later stages continue. Per-stage summaries are
+saved under `results/additional_experiments/runs/attempt_NNN/`.
+
+Default evaluations use small subsets and are exploratory. Set `EVAL_LIMIT=None`
+for configured latent-sensitivity counts and `PROBE_TRAIN=54000`, `PROBE_TEST=10000`
+for the full classifier split. Evaluation caches include checkpoint contents,
+configuration, observations, device and code. Results/checkpoints are written to
+Drive during execution, rather than copied after the run.
 
 The original 93 jobs and `run_colab.ipynb` are unchanged. Pinwheel dimensions
-2/4/8 and MNIST 8/16 require at most **five extra seed-123 training runs**.
-MNIST 32 is already in the original matrix and is reused when compatible.
-Seeds 124/125 are optional. Run all never launches generative training: its training
-cell is commented out and the helper additionally requires `confirm=True`.
-Uncomment that call only when you explicitly want the missing full-budget models.
-No original checkpoints, evaluations or summaries are overwritten. The report
-generator adds 95% Student t intervals alongside mean/SD in future paper reports;
-the notebook writes its new reports under `results/additional_experiments/`.
+2/4/8 and MNIST 8/16 need at most **five new seed-123 fits**. MNIST 32 is reused
+from the original matrix when compatible; if unavailable it is also trained in
+separate additional-experiment storage (at most six fits). Seeds 124/125 are
+optional. Other missing original models are reported without launching matrix
+training. Original checkpoints, evaluations and summaries are preserved. New tables
+and plots are saved under `results/additional_experiments/`.
 
 ## Project Structure
 
