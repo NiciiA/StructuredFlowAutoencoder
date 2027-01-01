@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 from statistics import mean, stdev
 from experiment_audit import posterior_family, read_run_record, historical_pinwheel_cnf
+from result_statistics import seed_interval
 
 
 TABLES = [
@@ -364,13 +365,14 @@ def comparison_figures(records, root):
             for key, values in groups.items():
                 seconds = [record['train_seconds'] for record in values]
                 quality = [metric(record, 'sliced_wasserstein') for record in values]
-                ax.errorbar(mean(seconds), mean(quality), xerr=stdev(seconds) if len(seconds) > 1 else None,
-                            yerr=stdev(quality) if len(quality) > 1 else None, marker='o', capsize=2,
-                             label=label(key))
+                timing, score = seed_interval(values, 'train_seconds'), seed_interval(values, 'sliced_wasserstein')
+                ax.errorbar(timing['mean'], score['mean'], xerr=timing['ci_half_width'],
+                            yerr=score['ci_half_width'], marker='o', capsize=2,
+                            label=label(key) + f" n={score['n']}")
             ax.set(title=dataset, xlabel='Fit seconds', ylabel='Sliced Wasserstein ↓')
             if groups:
                 ax.legend(fontsize=6)
-        fig.suptitle('Smoke execution diagnostics only' if smoke else 'Measured sample quality and compute cost')
+        fig.suptitle('Smoke execution diagnostics only' if smoke else 'Sample quality and compute; 95% Student t CI for n ≥ 2')
         fig.tight_layout()
         path = root / ('quality_vs_time_smoke.png' if smoke else 'quality_vs_time.png')
         fig.savefig(path, dpi=150)
@@ -436,15 +438,17 @@ def metric_figures(records, root):
                     rows = [(key, values) for key, values in groups.items() if any(metric(r, field) is not None for r in values)]
                     for index, (key, values) in enumerate(rows):
                         measured = [metric(r, field) for r in values if metric(r, field) is not None]
-                        ax.bar(index, mean(measured), yerr=stdev(measured) if len(measured) > 1 else None, capsize=3, alpha=.65)
+                        stats = seed_interval(values, field)
+                        ax.bar(index, stats['mean'], yerr=stats['ci_half_width'], capsize=3, alpha=.65)
                         ax.scatter([index] * len(measured), measured, s=12, c='black', zorder=3)
                     ax.set_xticks(range(len(rows)))
-                    ax.set_xticklabels([key[1] + '/' + key[2] + (f' ({key[7]})' if key[7] != '-' else '') for key, _ in rows], rotation=65, ha='right', fontsize=7)
+                    ax.set_xticklabels([key[1] + '/' + key[2] + (f' ({key[7]})' if key[7] != '-' else '')
+                                        + f" n={seed_interval(values, field)['n']}" for key, values in rows], rotation=65, ha='right', fontsize=7)
                     ax.set_title(field.replace('_', ' '), fontsize=10)
-                    ax.set_ylabel('Measured value; dots = seeds')
+                    ax.set_ylabel('Measured value; dots = seeds; bars = 95% CI')
                     if not rows:
                         ax.text(.5, .5, 'Not measured / applicable', transform=ax.transAxes, ha='center')
-                fig.suptitle(dataset + (' — smoke execution only' if smoke else ' — mean and sample SD where n ≥ 2'))
+                fig.suptitle(dataset + (' — smoke execution only' if smoke else ' — 95% Student t CI where n ≥ 2; n=1 exploratory'))
                 fig.tight_layout()
                 path = root / f"{dataset}_{name}{'_smoke' if smoke else ''}.png"
                 fig.savefig(path, dpi=150)
